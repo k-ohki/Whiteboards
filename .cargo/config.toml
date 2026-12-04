@@ -1,0 +1,5 @@
+# Rust のビルドは sccache を通す。
+# target-dir は全アプリ共有にするため、ユーザー全体の ~/.cargo/config.toml か
+# 環境変数 CARGO_TARGET_DIR で設定する（README 参照）。
+[build]
+rustc-wrapper = "sccache"

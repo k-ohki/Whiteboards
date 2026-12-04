@@ -1,0 +1,458 @@
+{
+ "format": "claude-whiteboard",
+ "version": 1,
+ "docs": {
+  "board/meta": {
+   "v": 1,
+   "title": "サンプル: リリース計画",
+   "order": [
+    "e3",
+    "e1",
+    "e2",
+    "e4",
+    "e5",
+    "e6",
+    "e7",
+    "e8",
+    "e9",
+    "e10",
+    "e11",
+    "e12",
+    "e13",
+    "e14",
+    "e15",
+    "e16",
+    "e17",
+    "e18",
+    "e19",
+    "e20",
+    "e21",
+    "e22",
+    "e23",
+    "e24",
+    "e25",
+    "e26",
+    "e27",
+    "e28",
+    "e30",
+    "e31",
+    "e32",
+    "e40",
+    "e41",
+    "e42",
+    "e43",
+    "e44",
+    "e45"
+   ]
+  },
+  "board/pages": {
+   "pages": {
+    "p1": {
+     "name": "計画",
+     "at": 1
+    },
+    "p2": {
+     "name": "図形一覧",
+     "at": 2
+    }
+   }
+  },
+  "elements/e1": {
+   "type": "text",
+   "x": 0,
+   "y": -150,
+   "text": "新機能リリース計画",
+   "size": "title"
+  },
+  "elements/e2": {
+   "type": "text",
+   "x": 0,
+   "y": -80,
+   "wrap": 900,
+   "text": "**3 週間**で β 公開まで進める。ボトルネックは *決済 API の審査*。審査待ちの間に UI を仕上げる。"
+  },
+  "elements/e3": {
+   "type": "container",
+   "x": 0,
+   "y": 20,
+   "w": 1060,
+   "h": 300,
+   "text": "開発フロー",
+   "color": "blue"
+  },
+  "elements/e4": {
+   "type": "shape",
+   "kind": "rounded",
+   "x": 40,
+   "y": 80,
+   "w": 200,
+   "h": 100,
+   "color": "green",
+   "text": "**仕様決定**\n要件を固める"
+  },
+  "elements/e5": {
+   "type": "shape",
+   "kind": "diamond",
+   "x": 320,
+   "y": 65,
+   "w": 200,
+   "h": 130,
+   "color": "yellow",
+   "text": "審査 OK?"
+  },
+  "elements/e6": {
+   "type": "shape",
+   "kind": "rounded",
+   "x": 600,
+   "y": 80,
+   "w": 200,
+   "h": 100,
+   "color": "purple",
+   "text": "実装\n- UI\n- API"
+  },
+  "elements/e7": {
+   "type": "shape",
+   "kind": "database",
+   "x": 860,
+   "y": 70,
+   "w": 160,
+   "h": 120,
+   "color": "white",
+   "text": "DB"
+  },
+  "elements/e8": {
+   "type": "shape",
+   "kind": "pill",
+   "x": 330,
+   "y": 240,
+   "w": 180,
+   "h": 56,
+   "hollow": true,
+   "stroke": "terracotta",
+   "text": "差し戻し"
+  },
+  "elements/e9": {
+   "type": "arrow",
+   "from": "e4",
+   "to": "e5",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  "elements/e10": {
+   "type": "arrow",
+   "from": "e5",
+   "to": "e6",
+   "label": "はい"
+  },
+  "elements/e11": {
+   "type": "arrow",
+   "from": "e5",
+   "to": "e8",
+   "fromSide": "bottom",
+   "toSide": "top",
+   "label": "いいえ",
+   "color": "terracotta",
+   "dash": true
+  },
+  "elements/e12": {
+   "type": "arrow",
+   "from": "e8",
+   "to": "e4",
+   "bends": [
+    "h",
+    -400
+   ]
+  },
+  "elements/e13": {
+   "type": "arrow",
+   "from": "e6",
+   "to": "e7",
+   "head": "both"
+  },
+  "elements/e14": {
+   "type": "table",
+   "x": 0,
+   "y": 380,
+   "size": "body",
+   "cols": {
+    "c1": {
+     "at": 1,
+     "w": 140
+    },
+    "c2": {
+     "at": 2,
+     "w": 110
+    },
+    "c3": {
+     "at": 3,
+     "w": 110
+    }
+   },
+   "rows": {
+    "r1": {
+     "at": 1,
+     "c1": "プラン",
+     "c2": "月額",
+     "c3": "利用者"
+    },
+    "r2": {
+     "at": 2,
+     "c1": "Free",
+     "c2": "$0",
+     "c3": "1,200"
+    },
+    "r3": {
+     "at": 3,
+     "c1": "Pro",
+     "c2": "$20",
+     "c3": "340"
+    },
+    "r4": {
+     "at": 4,
+     "c1": "Team",
+     "c2": "$60",
+     "c3": "85"
+    }
+   },
+   "fills": {
+    "r3": {
+     "c1": "green"
+    }
+   },
+   "heat": {
+    "cols": {
+     "c3": "blue"
+    }
+   }
+  },
+  "elements/e15": {
+   "type": "html",
+   "x": 420,
+   "y": 380,
+   "w": 300,
+   "h": 200,
+   "html": "<title>どの案にする？</title><style>body{padding:12px}button{display:block;width:100%;margin:6px 0;padding:8px;border:1px solid #ccc;border-radius:8px;background:#f7f6f2;text-align:left;font:inherit;cursor:pointer}b{float:right}</style><div id=l></div><script>var data=Object.assign({votes:[0,0,0]},appifactEmbed.load());var names=['A案: 段階公開','B案: 一斉公開','C案: 延期'];function draw(){var l=document.getElementById('l');l.innerHTML='';names.forEach(function(n,i){var b=document.createElement('button');b.type='button';b.textContent=n;var c=document.createElement('b');c.textContent=data.votes[i];b.appendChild(c);b.onclick=function(){data.votes[i]++;changed()};l.appendChild(b)})}function changed(){draw();appifactEmbed.save(data)}appifactEmbed.onLoad(function(t){if(t){data=t;draw()}});draw();</script>",
+   "state": "{\"votes\": [3, 1, 0]}"
+  },
+  "elements/e16": {
+   "type": "html",
+   "x": 760,
+   "y": 380,
+   "w": 300,
+   "h": 140,
+   "html": "<title>ボードの集計</title><style>body{padding:10px;font-size:13px}li{margin:2px 0}</style><div id=o>読み込み中…</div><button id=s type=button>ブロックを横一列に整列</button><script>var o=document.getElementById('o');appifactEmbed.onRead(function(b){var n=b.items.filter(function(i){return i.type==='shape'}).length;o.textContent='ブロック '+n+' 個 / 全 '+b.items.length+' 要素';});document.getElementById('s').onclick=function(){var b=appifactEmbed.read();if(!b)return;var xs=b.items.filter(function(i){return i.type==='shape'&&!i.locked&&i.in==='e3'});var edits=xs.map(function(n,k){return{id:n.id,x:40+k*250,y:80}});appifactEmbed.change(edits,function(ok){if(!ok)o.textContent='変更できませんでした'})};</script>",
+   "board": "change"
+  },
+  "elements/e17": {
+   "type": "shape",
+   "kind": "rounded",
+   "x": 760,
+   "y": 540,
+   "w": 300,
+   "h": 80,
+   "color": "yellow",
+   "text": "付箋: 審査は平均 5 営業日",
+   "textAlign": "left"
+  },
+  "elements/e18": {
+   "type": "stroke",
+   "x": 40,
+   "y": 600,
+   "points": [
+    0,
+    0,
+    40,
+    -10,
+    80,
+    6,
+    120,
+    -4,
+    160,
+    8,
+    200,
+    0
+   ],
+   "color": "terracotta",
+   "width": 5
+  },
+  "elements/e19": {
+   "type": "image",
+   "x": 1120,
+   "y": 60,
+   "w": 240,
+   "h": 160,
+   "by": "claude",
+   "style": "pen",
+   "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 160'><rect x='10' y='30' width='220' height='120' rx='14' fill='%23BCD8F6' stroke='%2326251F' stroke-width='3'/><circle cx='70' cy='90' r='28' fill='%23FCE38A' stroke='%2326251F' stroke-width='3'/><path d='M120 70 H200 M120 95 H190 M120 120 H170' stroke='%2326251F' stroke-width='5' stroke-linecap='round'/><path d='M40 30 L60 10 H180 L200 30' fill='none' stroke='%2326251F' stroke-width='3'/></svg>"
+  },
+  "elements/e20": {
+   "type": "text",
+   "x": 1120,
+   "y": 230,
+   "text": "決済ダイアログのイメージ",
+   "size": "small",
+   "color": "blue"
+  },
+  "elements/e21": {
+   "type": "image",
+   "x": 1120,
+   "y": 300,
+   "w": 300,
+   "by": "claude",
+   "sketch": "<main title=\"サインイン\" style=\"height:330px\"><nav><a aria-current=\"page\">ログイン</a><a>新規登録</a></nav><div class=\"flex flex-col gap-3\"><h2>おかえりなさい</h2><p>メールアドレスとパスワードを入力してください</p><input placeholder=\"Email\"><input placeholder=\"Password\"><div class=\"flex justify-between items-center\"><label>ログイン状態を保持</label><button class=\"bg-blue-500\">ログイン</button></div><img></div></main>"
+  },
+  "elements/e22": {
+   "type": "link",
+   "x": 1120,
+   "y": 720,
+   "href": "https://claude.ai/artifact/example",
+   "title": "リリース計画（スライド）",
+   "kind": "slides"
+  },
+  "elements/e23": {
+   "type": "text",
+   "x": 0,
+   "y": 680,
+   "text": "未決事項",
+   "size": "large",
+   "groups": [
+    "q1"
+   ]
+  },
+  "elements/e24": {
+   "type": "text",
+   "x": 0,
+   "y": 730,
+   "wrap": 360,
+   "text": "β の招待人数は？",
+   "groups": [
+    "q1"
+   ]
+  },
+  "elements/e25": {
+   "type": "text",
+   "x": 0,
+   "y": 760,
+   "wrap": 360,
+   "text": "",
+   "placeholder": "約 200 人",
+   "groups": [
+    "q1"
+   ]
+  },
+  "elements/e26": {
+   "type": "arrow",
+   "from": "e21",
+   "to": [
+    1460,
+    250
+   ],
+   "label": "ここを確認"
+  },
+  "elements/e27": {
+   "type": "sticker",
+   "face": true,
+   "on": "e6"
+  },
+  "elements/e28": {
+   "type": "sticker",
+   "face": true,
+   "on": "e6"
+  },
+  "elements/e30": {
+   "type": "shape",
+   "kind": "cloud",
+   "x": 0,
+   "y": 0,
+   "w": 260,
+   "h": 160,
+   "color": "peach",
+   "text": "2 ページ目のメモ",
+   "page": "p2"
+  },
+  "elements/e31": {
+   "type": "shape",
+   "kind": "person",
+   "x": 340,
+   "y": 0,
+   "w": 120,
+   "h": 160,
+   "color": "blue",
+   "text": "ユーザー",
+   "page": "p2"
+  },
+  "elements/e32": {
+   "type": "arrow",
+   "from": "e30",
+   "to": "e31",
+   "page": "p2"
+  },
+  "elements/e40": {
+   "type": "shape",
+   "kind": "hexagon",
+   "x": 0,
+   "y": 260,
+   "w": 170,
+   "h": 100,
+   "color": "green",
+   "text": "hexagon",
+   "page": "p2"
+  },
+  "elements/e41": {
+   "type": "shape",
+   "kind": "parallelogram",
+   "x": 200,
+   "y": 260,
+   "w": 170,
+   "h": 100,
+   "color": "blue",
+   "text": "parallelogram",
+   "page": "p2"
+  },
+  "elements/e42": {
+   "type": "shape",
+   "kind": "queue",
+   "x": 400,
+   "y": 260,
+   "w": 170,
+   "h": 100,
+   "color": "purple",
+   "text": "queue",
+   "page": "p2"
+  },
+  "elements/e43": {
+   "type": "shape",
+   "kind": "document",
+   "x": 600,
+   "y": 260,
+   "w": 170,
+   "h": 100,
+   "color": "yellow",
+   "text": "document",
+   "page": "p2"
+  },
+  "elements/e44": {
+   "type": "shape",
+   "kind": "rect",
+   "x": 800,
+   "y": 260,
+   "w": 170,
+   "h": 100,
+   "color": "pink",
+   "text": "rect",
+   "page": "p2"
+  },
+  "elements/e45": {
+   "type": "shape",
+   "kind": "ellipse",
+   "x": 1000,
+   "y": 260,
+   "w": 170,
+   "h": 100,
+   "color": "white",
+   "text": "ellipse",
+   "page": "p2"
+  }
+ },
+ "assets": {}
+}
