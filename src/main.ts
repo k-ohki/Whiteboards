@@ -2672,6 +2672,7 @@ function ftaProps(el: El, root: El, btn: (label: string, title: string, fn: () =
     void navigator.clipboard?.writeText(DG.outlineOf(S.board, rid)).then(() => toast("アウトラインをコピーしました"), () => toast("コピーできませんでした"));
   });
   const o = DG.optsOf(root);
+  btn("縦積み", "基本事象だけの子（3 つ以上）を 2 列に縦積みして横幅を抑える", () => commit(() => { root.diagram = { ...root.diagram, stack: o.stack === false }; }), o.stack !== false);
   btn(o.auto === false ? "自動 OFF" : "自動", "自動レイアウトのオン・オフ", () => commit(() => { root.diagram = { ...root.diagram, auto: o.auto === false }; }), o.auto !== false);
   btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
   sep();

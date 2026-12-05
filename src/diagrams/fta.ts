@@ -10,7 +10,7 @@
 import type { El } from "../model";
 import type { Box } from "../geometry";
 import type { DiagramKind, DNode, GenSpec, LayoutResult } from "./types";
-import { fitShape } from "./measure";
+import { fitShape, wrapText } from "./measure";
 
 export type Gate = "or" | "and" | "xor" | "inhibit" | "pand" | "kofn";
 export const GATES: { id: Gate; label: string; title: string }[] = [
@@ -28,7 +28,7 @@ const GATE_W = 40, GATE_H = 46;
 const G_EV = 16; // 事象の下端 → ゲートの上端
 const G_BUS = 22; // ゲートの下端 → 横線
 const G_CHILD = 20; // 横線 → 子の上端
-const HGAP = 28; // 隣の部分木との間
+const HGAP = 20; // 隣の部分木との間
 const INK = "#26251f";
 
 const isObj = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -181,17 +181,34 @@ export function cutSets(root: DNode): { sets: string[][]; truncated: boolean } {
 }
 
 // ---------------- 配置 ----------------
+//
+// 1. 行: 深さごとに行の上端をそろえる（縦積みの基本事象は除く）。
+// 2. 横: 部分木を「占める矩形の集まり」で表し、隣の部分木とは縦に重なる所だけ離す（輪郭で詰める）。
+//    浅い部分木は、深い隣の部分木の下の空いた所まで寄る。
+// 3. 縦積み: 子がすべて基本事象（3 つ以上）なら、ゲートの下の縦線の左右に 2 列で積む（横幅を半分以下にする）。
+
+type Rect = { x0: number; x1: number; y0: number; y1: number };
+
+const STACK_GAP = 14; // 縦積みの事象どうしの上下の間
+const STACK_OFF = 18; // 縦線から事象までの横の間
+const LABEL_H = 16; // p = … の行の高さ
+
+interface Info {
+  rects: Rect[]; // この部分木が占める所（x はこのノードの中心から、y は絶対）
+  off: number[]; // 子の中心の x（このノードの中心から）
+  stack: boolean;
+  gy: number; // ゲートの上端
+  qw: number; // Q = … の幅
+}
 
 function walk(n: DNode, fn: (n: DNode) => void) {
   fn(n);
   for (const c of n.children) walk(c, fn);
 }
 
-/** 部分木の幅（th に入れる） */
-function measure(n: DNode) {
-  for (const c of n.children) measure(c);
-  const block = n.children.reduce((s, c) => s + c.th, 0) + HGAP * Math.max(0, n.children.length - 1);
-  n.th = Math.max(n.w, block);
+function hasP(n: DNode) {
+  const p = ftaOf(n.el).p;
+  return p !== undefined && Number.isFinite(Number(p));
 }
 
 function stroke(pts: [number, number][], width = 2): Omit<El, "id"> {
@@ -200,41 +217,123 @@ function stroke(pts: [number, number][], width = 2): Omit<El, "id"> {
   return { type: "stroke", x: r(x), y: r(y), points: pts.flatMap((p) => [r(p[0] - x), r(p[1] - y)]), color: "ink", width };
 }
 
+const shift = (rs: Rect[], dx: number): Rect[] => rs.map((r) => ({ ...r, x0: r.x0 + dx, x1: r.x1 + dx }));
+
+/** right を left の右に置くときの、最小のずらし量（縦に重なる矩形どうしを gap 以上離す） */
+function separation(left: Rect[], right: Rect[], gap: number): number | null {
+  let need: number | null = null;
+  for (const a of left) for (const b of right) {
+    if (a.y0 >= b.y1 || b.y0 >= a.y1) continue;
+    const d = a.x1 + gap - b.x0;
+    if (need === null || d > need) need = d;
+  }
+  return need;
+}
+
+function qText(n: DNode): string | null {
+  const q = probability(n);
+  return q === null ? null : `Q = ${fmtP(q)}`;
+}
+
 export const fta: DiagramKind = {
   id: "fta",
   label: "故障の木（FTA）",
-  defaults: { auto: true },
+  defaults: { auto: true, stack: true },
 
   size(n) {
     const role = roleOf(n);
     if (role === "basic" || role === "undev") {
-      const f = fitShape(n.el.text ?? "", n.el.size, 120, { w: 40, h: 24 });
-      const k = role === "basic" ? 1.42 : 1.9;
-      return { w: Math.ceil(Math.max(role === "basic" ? 104 : 120, f.w * k)), h: Math.ceil(Math.max(role === "basic" ? 64 : 76, f.h * k)) };
+      const f = fitShape(n.el.text ?? "", n.el.size, 112, { w: 40, h: 24 });
+      const k = role === "basic" ? 1.3 : 1.7;
+      return { w: Math.ceil(Math.max(role === "basic" ? 92 : 104, f.w * k)), h: Math.ceil(Math.max(role === "basic" ? 56 : 68, f.h * k)) };
     }
-    return fitShape(n.el.text ?? "", n.el.size, role === "top" ? 240 : 200, { w: role === "top" ? 150 : 120, h: 52 });
+    return fitShape(n.el.text ?? "", n.el.size, role === "top" ? 200 : 140, { w: role === "top" ? 140 : 100, h: 48 });
   },
 
-  layout(root): LayoutResult {
-    measure(root);
-    // 深さごとに行をそろえる
+  layout(root, opts): LayoutResult {
+    const compact = opts.stack !== false; // stack: false なら縦積みしない（すべて横に並べる）
+    const isStack = (n: DNode) => compact && n.children.length >= 3 && n.children.every((c) => !c.children.length);
+    const stacked = new Set<string>();
+    walk(root, (n) => { if (isStack(n)) for (const c of n.children) stacked.add(c.id); });
+
+    // 1. 行（縦積みの事象は行に数えない）
     const rowH: number[] = [];
-    walk(root, (n) => { rowH[n.depth] = Math.max(rowH[n.depth] ?? 0, n.h); });
+    walk(root, (n) => {
+      if (stacked.has(n.id)) return;
+      const h = n.h + (!n.children.length && hasP(n) ? LABEL_H : 0);
+      rowH[n.depth] = Math.max(rowH[n.depth] ?? 0, h);
+    });
     const rowY: number[] = [root.y];
-    for (let d = 1; d < rowH.length; d++) rowY[d] = rowY[d - 1] + rowH[d - 1] + G_EV + GATE_H + G_BUS + G_CHILD;
-    const place = (n: DNode, left: number) => {
-      const cx = left + n.th / 2;
-      n.x = Math.round(cx - n.w / 2);
-      n.y = Math.round(rowY[n.depth]);
-      const block = n.children.reduce((s, c) => s + c.th, 0) + HGAP * Math.max(0, n.children.length - 1);
-      let x = left + (n.th - block) / 2;
-      for (const c of n.children) {
-        place(c, x);
-        x += c.th + HGAP;
+    for (let d = 1; d < rowH.length; d++) rowY[d] = rowY[d - 1] + (rowH[d - 1] ?? 0) + G_EV + GATE_H + G_BUS + G_CHILD;
+    const gateTop = (n: DNode) => n.y + n.h + G_EV;
+
+    // 2. 部分木ごとに、占める所と子の位置を決める
+    const info = new Map<string, Info>();
+    const build = (n: DNode): Info => {
+      if (!stacked.has(n.id)) n.y = Math.round(rowY[n.depth] ?? n.y);
+      const own: Rect[] = [{ x0: -n.w / 2, x1: n.w / 2, y0: n.y, y1: n.y + n.h }];
+      const inf: Info = { rects: own, off: [], stack: false, gy: gateTop(n), qw: 0 };
+      info.set(n.id, inf);
+      if (!n.children.length) {
+        if (hasP(n)) own.push({ x0: -n.w / 2, x1: n.w / 2, y0: n.y + n.h, y1: n.y + n.h + LABEL_H });
+        return inf;
       }
+      const gy = inf.gy;
+      const q = qText(n);
+      inf.qw = q ? wrapText(q, 14, 999).width + 10 : 0;
+      own.push({ x0: -GATE_W / 2, x1: GATE_W / 2 + inf.qw, y0: n.y + n.h, y1: gy + GATE_H });
+
+      if (isStack(n)) {
+        // 縦線の左右に 2 列。数が奇数なら最後の 1 つは縦線の真下
+        inf.stack = true;
+        let y = gy + GATE_H + G_CHILD;
+        const kids = n.children;
+        for (let i = 0; i < kids.length; i += 2) {
+          const pair = kids.slice(i, i + 2);
+          const alone = pair.length === 1;
+          const rowHgt = Math.max(...pair.map((c) => c.h + (hasP(c) ? LABEL_H : 0)));
+          pair.forEach((c, j) => {
+            c.y = Math.round(y);
+            const dx = alone ? 0 : j === 0 ? -(STACK_OFF + c.w / 2) : STACK_OFF + c.w / 2;
+            inf.off.push(dx);
+            own.push({ x0: dx - c.w / 2, x1: dx + c.w / 2, y0: c.y, y1: c.y + c.h + (hasP(c) ? LABEL_H : 0) });
+            info.set(c.id, { rects: [], off: [], stack: false, gy: 0, qw: 0 });
+          });
+          y += rowHgt + STACK_GAP;
+        }
+        own.push({ x0: -2, x1: 2, y0: gy + GATE_H, y1: y });
+        return inf;
+      }
+
+      const subs = n.children.map(build);
+      let acc: Rect[] = [];
+      let prev = -Infinity;
+      n.children.forEach((c, i) => {
+        let dx = 0;
+        if (i > 0) {
+          const need = separation(acc, subs[i].rects, HGAP);
+          dx = Math.max(need ?? -Infinity, prev + (n.children[i - 1].w + c.w) / 2 + HGAP / 2);
+        }
+        inf.off.push(dx);
+        acc = acc.concat(shift(subs[i].rects, dx));
+        prev = dx;
+      });
+      const center = (inf.off[0] + inf.off[inf.off.length - 1]) / 2;
+      inf.off = inf.off.map((o) => o - center);
+      const childTop = Math.min(...n.children.map((c) => c.y));
+      own.push({ x0: Math.min(...inf.off, 0) - 1, x1: Math.max(...inf.off, 0) + 1, y0: gy + GATE_H, y1: childTop });
+      inf.rects = own.concat(shift(acc, -center));
+      return inf;
     };
-    const rcx = root.x + root.w / 2;
-    place(root, rcx - root.th / 2);
+    build(root);
+
+    // 3. 絶対位置（ルートの中心は動かさない）
+    const place = (n: DNode, cx: number) => {
+      n.x = Math.round(cx - n.w / 2);
+      const inf = info.get(n.id)!;
+      n.children.forEach((c, i) => place(c, cx + inf.off[i]));
+    };
+    place(root, root.x + root.w / 2);
 
     const boxes = new Map<string, Box>();
     const patch = new Map<string, Partial<El>>();
@@ -248,25 +347,37 @@ export const fta: DiagramKind = {
 
       const cx = n.x + n.w / 2;
       if (!n.children.length) {
-        if (f.p !== undefined && Number.isFinite(Number(f.p))) {
-          gen.push({ key: `p:${n.id}`, el: { type: "text", x: n.x - 20, y: n.y + n.h + 2, wrap: n.w + 40, textAlign: "center", size: "small", color: "#6b6960", text: `p = ${fmtP(Number(f.p))}` } });
+        if (hasP(n)) {
+          gen.push({ key: `p:${n.id}`, el: { type: "text", x: n.x, y: n.y + n.h + 1, wrap: n.w, textAlign: "center", size: "small", color: "#6b6960", text: `p = ${fmtP(Number(f.p))}` } });
         }
         return;
       }
-      const gy = rowY[n.depth] + rowH[n.depth] + G_EV;
-      const bus = gy + GATE_H + G_BUS;
-      const g = gateOf(n.el);
+      const inf = info.get(n.id)!;
+      const gy = inf.gy;
+      const gb = gy + GATE_H - 3;
       gen.push({ key: `i:${n.id}`, el: stroke([[cx, n.y + n.h], [cx, gy + 4]]) });
-      gen.push({ key: `g:${n.id}`, el: { type: "image", x: Math.round(cx - GATE_W / 2), y: Math.round(gy), w: GATE_W, h: GATE_H, src: gateSvg(g, kOf(n.el, n.children.length), n.children.length) } });
+      gen.push({ key: `g:${n.id}`, el: { type: "image", x: Math.round(cx - GATE_W / 2), y: Math.round(gy), w: GATE_W, h: GATE_H, src: gateSvg(gateOf(n.el), kOf(n.el, n.children.length), n.children.length) } });
       // 線は 2 点ずつのペン線にする（3 点以上は滑らかな曲線になるため）
-      const xs = n.children.map((c) => c.x + c.w / 2);
-      gen.push({ key: `o:${n.id}`, el: stroke([[cx, gy + GATE_H - 3], [cx, bus]]) });
-      if (Math.max(...xs, cx) - Math.min(...xs, cx) > 0.5) gen.push({ key: `b:${n.id}`, el: stroke([[Math.min(...xs, cx), bus], [Math.max(...xs, cx), bus]]) });
-      n.children.forEach((c, i) => gen.push({ key: c.id, el: stroke([[xs[i], bus], [xs[i], c.y]]) }));
-      const q = probability(n);
-      if (q !== null) {
-        gen.push({ key: `q:${n.id}`, el: { type: "text", x: Math.round(cx + GATE_W / 2 + 6), y: Math.round(gy + 14), size: "small", color: "#6b6960", text: `Q = ${fmtP(q)}` } });
+      if (inf.stack) {
+        const last = n.children[n.children.length - 1];
+        const alone = n.children.length % 2 === 1;
+        const end = alone ? last.y : Math.max(...n.children.map((c) => c.y + c.h / 2));
+        gen.push({ key: `o:${n.id}`, el: stroke([[cx, gb], [cx, end]]) });
+        n.children.forEach((c, i) => {
+          if (alone && i === n.children.length - 1) return;
+          const left = c.x + c.w / 2 < cx;
+          const my = c.y + c.h / 2;
+          gen.push({ key: c.id, el: stroke([[cx, my], [left ? c.x + c.w : c.x, my]]) });
+        });
+      } else {
+        const bus = gy + GATE_H + G_BUS;
+        const xs = n.children.map((c) => c.x + c.w / 2);
+        gen.push({ key: `o:${n.id}`, el: stroke([[cx, gb], [cx, bus]]) });
+        if (Math.max(...xs, cx) - Math.min(...xs, cx) > 0.5) gen.push({ key: `b:${n.id}`, el: stroke([[Math.min(...xs, cx), bus], [Math.max(...xs, cx), bus]]) });
+        n.children.forEach((c, i) => gen.push({ key: c.id, el: stroke([[xs[i], bus], [xs[i], c.y]]) }));
       }
+      const q = qText(n);
+      if (q) gen.push({ key: `q:${n.id}`, el: { type: "text", x: Math.round(cx + GATE_W / 2 + 4), y: Math.round(gy + 14), size: "small", color: "#6b6960", text: q } });
     });
     return { boxes, gen, patch };
   },

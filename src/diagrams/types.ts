@@ -12,10 +12,11 @@ import type { Box } from "../geometry";
 export interface DiagramOpts {
   kind: string;
   v: 1;
-  dir?: "right" | "left" | "both" | "down";
+  dir?: "right" | "left" | "both";
   edge?: "curve" | "elbow";
   mode?: "tree" | "organic";
   auto?: boolean; // false で自動レイアウトを止める
+  stack?: boolean; // 故障の木: 基本事象だけの子を 2 列に縦積みする（既定 true）
 }
 
 export interface DNode {

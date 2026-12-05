@@ -130,6 +130,8 @@ scripts/artifact.mjs             dist-artifact/ から publish_files / declare_c
   生成要素のキーは `<種類>:<ノード id>` か子の id（`DG.ownerOf` で持ち主を引く。ゲートを選ぶとその事象のプロパティを出す）。
   役割（top / event / basic / undev）が変わったときだけ、`LayoutResult.patch` で形と色を変える（`fta.r` に今の役割）。人が変えた色は残る。
   故障の木のノードには「＋」（クイック追加）を出さない（下のゲートと重なるため）。
+  配置: 行は深さごとにそろえ、横は部分木の占める矩形どうしを縦に重なる所だけ離して詰める（輪郭で詰める。浅い部分木は深い隣の下に寄る）。
+  子がすべて基本事象（3 つ以上）なら、ゲートの下の縦線の左右に 2 列で縦積みする（`diagram.stack: false` で横に並べる）。
 - 図の種類を足すときは: `DiagramKind` を実装して `KINDS` に登録、agent.ts の `diagram_create` の enum、agent-guide.ts、README を揃える。
   フロー図・電気図面のようなグラフは ELK（elkjs、動的 import）を使う予定。
 

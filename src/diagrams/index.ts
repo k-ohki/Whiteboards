@@ -432,9 +432,10 @@ export function dropNode(b: Board, id: string, at: Pt, boxOf: (id: string) => Bo
   }
   const sib = childrenOf(b, el.dg.p);
   if (opts.kind === "fta") {
-    // 上から下へ広がる図: 兄弟は左から右の順
-    const cx = (e: El) => (e === el ? at[0] : center(boxOf(e.id) ?? rb)[0]);
-    renumber(sib.sort((a, c) => cx(a) - cx(c)));
+    // 上から下へ広がる図: 兄弟は上の行から、同じ行は左から右の順（縦積みは 2 列で 1 行ずつ）
+    const pos = (e: El): Pt => (e === el ? at : center(boxOf(e.id) ?? rb));
+    const row = (e: El) => Math.round(pos(e)[1] / 24);
+    renumber(sib.sort((a, c) => row(a) - row(c) || pos(a)[0] - pos(c)[0]));
     return true;
   }
   const cy = (e: El) => (e === el ? at[1] : center(boxOf(e.id) ?? rb)[1]);
