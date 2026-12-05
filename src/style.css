@@ -264,3 +264,5 @@ body.presenting #viewport { background-image: none; }
 .ai-chat-row textarea { flex: 1; min-height: 40px; max-height: 140px; resize: vertical; font: inherit; font-size: 14px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; user-select: text; -webkit-user-select: text; }
 .ai-chat-row button { border: 1px solid var(--line); min-height: 38px; }
 @media (max-width: 600px) { #ai-panel { left: 8px; right: 8px; width: auto; } }
+.p-input { width: 74px; font: inherit; font-size: 13px; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+.cut-sets { max-height: 50vh; overflow: auto; margin: 0 0 12px; padding: 10px; background: #f4f2ec; border-radius: 8px; font: 12.5px/1.6 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }

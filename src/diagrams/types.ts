@@ -12,7 +12,7 @@ import type { Box } from "../geometry";
 export interface DiagramOpts {
   kind: string;
   v: 1;
-  dir?: "right" | "left" | "both";
+  dir?: "right" | "left" | "both" | "down";
   edge?: "curve" | "elbow";
   mode?: "tree" | "organic";
   auto?: boolean; // false で自動レイアウトを止める
@@ -46,6 +46,8 @@ export interface LayoutResult {
   /** ノードの位置と大きさ（左上・幅・高さ） */
   boxes: Map<string, Box>;
   gen: GenSpec[];
+  /** ノードの見た目の変更（形など。値 undefined はフィールドを消す） */
+  patch?: Map<string, Partial<El>>;
 }
 
 export interface DiagramKind {
@@ -58,4 +60,8 @@ export interface DiagramKind {
   layout(root: DNode, opts: DiagramOpts, live?: { fixed: Set<string>; ticks: number }): LayoutResult;
   /** 新しいノードの見た目 */
   nodeStyle(depth: number, branchIndex: number, branchEl: El | null): Partial<El>;
+  /** アウトラインの 1 項目の文字から、表示する文字とノードの追加の項目を取り出す（FTA の [AND] など） */
+  parseItem?(text: string): { text: string; props: Partial<El> };
+  /** アウトラインに書き出すときの 1 項目の文字 */
+  itemText?(el: El): string;
 }

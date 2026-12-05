@@ -12,6 +12,8 @@ import * as io from "./io";
 import { Agent, AgentHost } from "./agent";
 import { PageChat } from "./ai-chat";
 import * as DG from "./diagrams";
+import * as FTA from "./diagrams/fta";
+import type { DNode as DG_DNode } from "./diagrams/types";
 import sampleText from "../samples/sample.whiteboard.json?raw";
 
 // ---------------- 状態 ----------------
@@ -181,7 +183,9 @@ function drawOverlay() {
         const [x, y] = elPoint(el.id, 1, 0, 18, -18);
         addDiv("handle rot", x, y, (h) => { h.dataset.rot = el.id; h.title = "回転（Shift で 15° ずつ）"; });
       }
-      if (el.type === "shape" || el.type === "note") {
+      // 故障の木のノードは、下にゲートがあるので「＋」を出さない（＋子 / Tab で足す）
+      const ftaNode = DG.rootIdOf(el) && DG.optsOf(S.board.els.get(DG.rootIdOf(el)!)!).kind === "fta";
+      if ((el.type === "shape" || el.type === "note") && !ftaNode) {
         for (const [side, rx, ry, ox, oy] of [["top", 0.5, 0, 0, -30], ["right", 1, 0.5, 30, 0], ["bottom", 0.5, 1, 0, 30], ["left", 0, 0.5, -30, 0]] as [string, number, number, number, number][]) {
           const [x, y] = elPoint(el.id, rx, ry, ox, oy);
           addDiv("plus", x, y, (h) => { h.dataset.plus = side; h.dataset.id = el.id; h.textContent = "+"; h.title = "隣に追加（Ctrl+矢印キー）"; });
@@ -2175,7 +2179,9 @@ function drawProps() {
     btn("↻", "まとめて 90° 回転", () => rotateSelBy(90));
     sep();
   }
-  if (els.length === 1 && DG.rootIdOf(els[0])) diagramProps(els[0], btn, addLabel, sep);
+  // 図のノード（FTA のゲートを選んだときは、その事象）
+  const dgEl = els.length === 1 ? (DG.rootIdOf(els[0]) ? els[0] : DG.ownerOf(S.board, els[0])) : null;
+  if (dgEl && DG.rootIdOf(dgEl)) diagramProps(dgEl, btn, addLabel, sep);
   btn("⧉", "複製 (Ctrl+D)", () => cmdDuplicate());
   btn("前面", "最前面へ (])", () => cmdOrder(true));
   btn("背面", "最背面へ ([)", () => cmdOrder(false));
@@ -2446,10 +2452,10 @@ function diagramAddOutline(id: string, text: string): boolean {
   return true;
 }
 
-function diagramCreate(outline: string) {
-  const tree = DG.parseOutline(outline);
+function diagramCreate(outline: string, kind = "mindmap") {
+  const tree = DG.parseOutline(outline, kind === "fta" ? "頂上事象" : undefined);
   if (!tree) return;
-  const els = DG.createFromOutline(S.board, "mindmap", tree, centerWorld());
+  const els = DG.createFromOutline(S.board, kind, tree, centerWorld());
   commit(() => {
     addElements(els);
     select([els[0].id]);
@@ -2464,27 +2470,46 @@ function diagramCreate(outline: string) {
 }
 
 const DG_SAMPLE = "中心テーマ\n- アイデア\n  - 詳しく\n- 課題\n- 次にやること";
+const FTA_SAMPLE = [
+  "システムが停止する [OR]",
+  "- 電源を失う [AND]",
+  "  - 商用電源の停電 [p=0.01]",
+  "  - 非常用発電機が起動しない [OR]",
+  "    - 燃料切れ [p=0.005]",
+  "    - 起動装置の故障 [p=0.002]",
+  "- 制御装置の故障 [p=0.001]",
+  "- 冷却が止まる [2/3]",
+  "  - ポンプ A の故障 [p=0.02]",
+  "  - ポンプ B の故障 [p=0.02]",
+  "  - ポンプ C の故障 [p=0.02]",
+  "- 誤操作 [未展開] [p=0.0005]",
+].join("\n");
 
 function diagramMenu(anchor: HTMLElement) {
   openMenu(anchor, [
     { label: "新しいマインドマップ", run: () => diagramCreate(DG_SAMPLE) },
-    { label: "アウトラインから作成…", run: () => outlineDialog() },
+    { label: "マインドマップをアウトラインから作成…", run: () => outlineDialog("mindmap") },
+    { label: "新しい故障の木（FTA）", run: () => diagramCreate(FTA_SAMPLE, "fta") },
+    { label: "故障の木をアウトラインから作成…", run: () => outlineDialog("fta") },
   ]);
 }
 
-function outlineDialog() {
+function outlineDialog(kind = "mindmap") {
+  const isFta = kind === "fta";
   const wrap = document.createElement("div");
   wrap.className = "dg-dialog";
   wrap.innerHTML =
-    `<div class="dg-box" role="dialog" aria-label="アウトラインから作成"><h3>アウトラインから作成</h3>` +
-    `<p>字下げした箇条書き（Markdown）を貼り付けてください。1 行目が中心になります。</p>` +
+    `<div class="dg-box" role="dialog" aria-label="アウトラインから作成"><h3>${isFta ? "故障の木をアウトラインから作成" : "アウトラインから作成"}</h3>` +
+    (isFta
+      ? `<p>字下げした箇条書きを貼り付けてください。1 行目が頂上事象です。[AND] [OR] [2/3] [XOR] [禁止] [PAND] でゲート、[p=0.001] で基本事象の確率、[未展開] で未展開事象になります（ゲートの既定は OR）。</p>`
+      : `<p>字下げした箇条書き（Markdown）を貼り付けてください。1 行目が中心になります。</p>`) +
     `<textarea rows="12" spellcheck="false"></textarea>` +
     `<div class="dg-actions"><button type="button" data-a="cancel">キャンセル</button><button type="button" data-a="ok" class="primary">作成</button></div></div>`;
   document.body.appendChild(wrap);
   const ta = wrap.querySelector("textarea")!;
-  ta.value = DG_SAMPLE;
+  ta.value = isFta ? FTA_SAMPLE : DG_SAMPLE;
   const close = () => { wrap.remove(); viewport.focus(); };
-  const ok = () => { const v = ta.value; close(); diagramCreate(v); };
+  const ok = () => { const v = ta.value; close(); diagramCreate(v, kind); };
   wrap.addEventListener("click", (e) => {
     const a = (e.target as HTMLElement).dataset.a;
     if (a === "ok") ok();
@@ -2549,6 +2574,7 @@ function diagramProps(el: El, btn: (label: string, title: string, fn: () => void
   if (!root) return;
   const o = DG.optsOf(root);
   const setOpt = (k: string, v: unknown) => commit(() => { root.diagram = { ...root.diagram, [k]: v }; });
+  if (o.kind === "fta") return ftaProps(el, root, btn, addLabel, sep);
   addLabel("マインドマップ");
   btn("＋子", "子を追加 (Tab)", () => diagramAdd(el.id, "child"));
   if (el.id !== rid) btn("＋兄弟", "兄弟を追加 (Enter)", () => diagramAdd(el.id, "sibling"));
@@ -2571,6 +2597,144 @@ function diagramProps(el: El, btn: (label: string, title: string, fn: () => void
   });
   btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
   sep();
+}
+
+// ---------- 故障の木（FTA） ----------
+
+function findNode(root: DG_DNode | null, id: string): DG_DNode | null {
+  if (!root) return null;
+  if (root.id === id) return root;
+  for (const c of root.children) {
+    const r = findNode(c, id);
+    if (r) return r;
+  }
+  return null;
+}
+
+function ftaProps(el: El, root: El, btn: (label: string, title: string, fn: () => void, on?: boolean) => HTMLButtonElement, addLabel: (t: string) => void, sep: () => void) {
+  const box = $("#props");
+  const rid = root.id;
+  const tree = DG.treeOf(S.board, rid);
+  const node = findNode(tree, el.id);
+  const f = FTA.ftaOf(el);
+  const setFta = (k: string, v: unknown) => commit(() => {
+    const next = { ...FTA.ftaOf(el), [k]: v };
+    if (v === undefined) delete next[k];
+    el.fta = next;
+  });
+  addLabel("故障の木");
+  btn("＋子", "下に事象を追加 (Tab)", () => diagramAdd(el.id, "child"));
+  if (el.id !== rid) btn("＋兄弟", "隣に事象を追加 (Enter)", () => diagramAdd(el.id, "sibling"));
+  sep();
+  if (node?.children.length) {
+    addLabel("ゲート");
+    const g = FTA.gateOf(el);
+    for (const x of FTA.GATES) btn(x.label, x.title, () => setFta("gate", x.id), g === x.id);
+    if (g === "kofn") {
+      const inp = document.createElement("input");
+      inp.type = "number";
+      inp.className = "rot-input";
+      inp.min = "1";
+      inp.max = String(node.children.length);
+      inp.title = "k（何個以上で起きるか）";
+      inp.value = String(FTA.kOf(el, node.children.length));
+      inp.onchange = () => setFta("k", Math.max(1, Math.min(node.children.length, Math.round(Number(inp.value) || 1))));
+      box.appendChild(inp);
+      addLabel(`/ ${node.children.length}`);
+    }
+  } else if (el.id !== rid) {
+    addLabel("事象");
+    btn("基本", "基本事象（楕円）", () => setFta("t", undefined), f.t !== "undev");
+    btn("未展開", "未展開事象（ひし形）", () => setFta("t", "undev"), f.t === "undev");
+    addLabel("p");
+    const inp = document.createElement("input");
+    inp.className = "p-input";
+    inp.placeholder = "確率";
+    inp.title = "発生確率（0〜1。例: 0.001 や 1e-4）";
+    inp.value = f.p !== undefined ? String(f.p) : "";
+    inp.onchange = () => {
+      const v = inp.value.trim();
+      const n = Number(v);
+      if (!v) return setFta("p", undefined);
+      if (!Number.isFinite(n) || n < 0 || n > 1) return toast("確率は 0〜1 の数で入れてください");
+      setFta("p", n);
+    };
+    inp.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") inp.blur(); });
+    box.appendChild(inp);
+  }
+  if (node) {
+    const q = FTA.probability(node);
+    if (q !== null && node.children.length) addLabel(`Q = ${FTA.fmtP(q)}`);
+  }
+  sep();
+  btn("カットセット", "頂上事象の最小カットセットを出す", () => showCutSets(rid));
+  btn("MD", "アウトライン（Markdown）をコピー", () => {
+    void navigator.clipboard?.writeText(DG.outlineOf(S.board, rid)).then(() => toast("アウトラインをコピーしました"), () => toast("コピーできませんでした"));
+  });
+  const o = DG.optsOf(root);
+  btn(o.auto === false ? "自動 OFF" : "自動", "自動レイアウトのオン・オフ", () => commit(() => { root.diagram = { ...root.diagram, auto: o.auto === false }; }), o.auto !== false);
+  btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
+  sep();
+}
+
+/** 最小カットセットのダイアログ */
+function showCutSets(rid: string) {
+  const tree = DG.treeOf(S.board, rid);
+  if (!tree) return;
+  const { sets, truncated } = FTA.cutSets(tree);
+  // 基本事象の確率（同じ文字は同じ事象）
+  const pOf = new Map<string, number>();
+  const walk = (n: DG_DNode) => {
+    if (!n.children.length) {
+      const p = FTA.ftaOf(n.el).p;
+      const k = String(n.el.text ?? n.id).replace(/\s+/g, " ").trim() || n.id;
+      if (typeof p === "number") pOf.set(k, p);
+    }
+    n.children.forEach(walk);
+  };
+  walk(tree);
+  const rows = sets.map((s) => {
+    const p = s.every((x) => pOf.has(x)) ? s.reduce((a, x) => a * pOf.get(x)!, 1) : null;
+    return { s, p };
+  }).sort((a, b) => a.s.length - b.s.length || (b.p ?? -1) - (a.p ?? -1));
+  const q = FTA.probability(tree);
+  const text = [
+    `頂上事象: ${String(tree.el.text ?? "")}`,
+    q !== null ? `頂上事象の確率 Q = ${FTA.fmtP(q)}（事象は独立と仮定）` : "",
+    `最小カットセット ${rows.length} 件${truncated ? "（多すぎるため途中まで）" : ""}`,
+    ...rows.map((r, i) => `${i + 1}. {${r.s.join(", ")}}${r.p !== null ? `  p = ${FTA.fmtP(r.p)}` : ""}`),
+  ].filter(Boolean).join("\n");
+  const wrap = document.createElement("div");
+  wrap.className = "dg-dialog";
+  const boxEl = document.createElement("div");
+  boxEl.className = "dg-box";
+  boxEl.setAttribute("role", "dialog");
+  const h = document.createElement("h3");
+  h.textContent = `最小カットセット（${rows.length} 件）`;
+  const note = document.createElement("p");
+  note.textContent = "頂上事象を起こす、基本事象の最小の組です。1 つだけの組は単一故障点です。同じ文字の基本事象は同じ事象として扱い、XOR は OR として数えます。";
+  const pre = document.createElement("pre");
+  pre.className = "cut-sets";
+  pre.textContent = text;
+  const act = document.createElement("div");
+  act.className = "dg-actions";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.textContent = "コピー";
+  copy.onclick = () => void navigator.clipboard?.writeText(text).then(() => toast("コピーしました"), () => toast("コピーできませんでした"));
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "primary";
+  close.textContent = "閉じる";
+  const done = () => { wrap.remove(); viewport.focus(); };
+  close.onclick = done;
+  wrap.addEventListener("click", (e) => { if (e.target === wrap) done(); });
+  wrap.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Escape") done(); });
+  act.append(copy, close);
+  boxEl.append(h, note, pre, act);
+  wrap.appendChild(boxEl);
+  document.body.appendChild(wrap);
+  close.focus();
 }
 
 // ---------------- 消しゴム ----------------

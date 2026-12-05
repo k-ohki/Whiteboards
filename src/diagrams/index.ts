@@ -8,12 +8,13 @@ import { Board, El, nextId, pageOf, Pt } from "../model";
 import type { Box } from "../geometry";
 import type { DiagramKind, DiagramOpts, DNode, LayoutResult } from "./types";
 import { mindmap } from "./mindmap";
+import { fta } from "./fta";
 import { OTree, toOutline } from "./outline";
 
 export type { DiagramOpts } from "./types";
 export { parseOutline } from "./outline";
 
-export const KINDS: Record<string, DiagramKind> = { mindmap };
+export const KINDS: Record<string, DiagramKind> = { mindmap, fta };
 
 function isObj(v: unknown): v is Record<string, any> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -29,6 +30,13 @@ export function isRoot(el: El | undefined): boolean {
 
 export function isGen(el: El | undefined): boolean {
   return !!el && isObj(el.dg) && !!el.dg.gen;
+}
+
+/** 生成要素の持ち主のノード（FTA のゲート g:<id> など）。キーが子の id ならその子 */
+export function ownerOf(b: Board, el: El | undefined): El | null {
+  if (!isGen(el) || typeof el!.dg.c !== "string") return null;
+  const k = el!.dg.c as string;
+  return b.els.get(k.includes(":") ? k.slice(k.indexOf(":") + 1) : k) ?? null;
 }
 
 /** 図のノード（ルートを含む）なら、そのルートの id */
@@ -177,6 +185,15 @@ function same(a: number | undefined, v: number) {
 }
 
 function apply(b: Board, t: Tree, res: LayoutResult, changed: Set<string>, skip?: Set<string>) {
+  for (const [id, p] of res.patch ?? []) {
+    const el = b.els.get(id);
+    if (!el) continue;
+    for (const [k, v] of Object.entries(p)) {
+      if (v === undefined) delete el[k];
+      else el[k] = v;
+    }
+    changed.add(id);
+  }
   for (const [id, bx] of res.boxes) {
     if (skip?.has(id)) continue;
     const el = b.els.get(id);
@@ -266,7 +283,7 @@ export function subtree(b: Board, id: string): string[] {
   const set = new Set([id]);
   const rec = (p: string) => { for (const c of childrenOf(b, p)) if (!set.has(c.id)) { set.add(c.id); rec(c.id); } };
   rec(id);
-  for (const e of b.els.values()) if (isGen(e) && set.has(e.dg.c)) set.add(e.id);
+  for (const e of b.els.values()) if (isGen(e) && typeof e.dg.c === "string" && set.has(e.dg.c.replace(/^[a-z]+:/, ""))) set.add(e.id);
   return [...set];
 }
 
@@ -293,7 +310,8 @@ function newNode(b: Board, parentId: string, text: string, id: string, o: number
   const kind = kindOf(root)!;
   const bi = depth === 0 ? childrenOf(b, rootId).length : 0;
   const style = kind.nodeStyle(depth + 1, bi, branch);
-  const el = { type: "shape", ...style, id, text, x: parent.x ?? 0, y: parent.y ?? 0, w: 100, h: 40, dg: { d: rootId, p: parentId, o } } as El;
+  const it = kind.parseItem?.(text) ?? { text, props: {} };
+  const el = { type: "shape", ...style, ...mergeProps(style, it.props), id, text: it.text || text, x: parent.x ?? 0, y: parent.y ?? 0, w: 100, h: 40, dg: { d: rootId, p: parentId, o } } as El;
   if (root.page) el.page = root.page;
   return el;
 }
@@ -329,16 +347,26 @@ export function createFromOutline(b: Board, kindId: string, tree: OTree, center:
   let k = 0;
   const out: El[] = [];
   const rootId = ids[k++];
-  out.push({ type: "shape", ...kind.nodeStyle(0, 0, null), id: rootId, text: tree.text, x: Math.round(center[0] - 80), y: Math.round(center[1] - 30), w: 160, h: 60, diagram: { kind: kindId, v: 1, ...kind.defaults } } as El);
+  const item = (t: string) => kind.parseItem?.(t) ?? { text: t, props: {} };
+  const ri = item(tree.text);
+  out.push({ type: "shape", ...kind.nodeStyle(0, 0, null), ...ri.props, id: rootId, text: ri.text, x: Math.round(center[0] - 80), y: Math.round(center[1] - 30), w: 160, h: 60, diagram: { kind: kindId, v: 1, ...kind.defaults } } as El);
   const rec = (t: OTree, parentId: string, depth: number, branch: El | null) => {
     t.children.forEach((c, i) => {
       const style = kind.nodeStyle(depth + 1, i, branch);
-      const el = { type: "shape", ...style, id: ids[k++], text: c.text, x: 0, y: 0, w: 100, h: 40, dg: { d: rootId, p: parentId, o: i } } as El;
+      const it = item(c.text);
+      const el = { type: "shape", ...style, ...mergeProps(style, it.props), id: ids[k++], text: it.text, x: 0, y: 0, w: 100, h: 40, dg: { d: rootId, p: parentId, o: i } } as El;
       out.push(el);
       rec(c, el.id, depth + 1, depth === 0 ? el : branch);
     });
   };
   rec(tree, rootId, 0, null);
+  return out;
+}
+
+/** ノードの既定の見た目と、アウトラインから読んだ項目を合わせる（fta などの入れ子は中身を合わせる） */
+function mergeProps(style: Partial<El>, props: Partial<El>): Partial<El> {
+  const out: Partial<El> = { ...props };
+  for (const [k, v] of Object.entries(props)) if (isObj(v) && isObj((style as any)[k])) (out as any)[k] = { ...(style as any)[k], ...v };
   return out;
 }
 
@@ -403,6 +431,12 @@ export function dropNode(b: Board, id: string, at: Pt, boxOf: (id: string) => Bo
     return true;
   }
   const sib = childrenOf(b, el.dg.p);
+  if (opts.kind === "fta") {
+    // 上から下へ広がる図: 兄弟は左から右の順
+    const cx = (e: El) => (e === el ? at[0] : center(boxOf(e.id) ?? rb)[0]);
+    renumber(sib.sort((a, c) => cx(a) - cx(c)));
+    return true;
+  }
   const cy = (e: El) => (e === el ? at[1] : center(boxOf(e.id) ?? rb)[1]);
   if (el.dg.p === rid && (opts.dir ?? "both") === "both") {
     const sideOf = (e: El) => ((e === el ? at[0] : center(boxOf(e.id) ?? rb)[0]) < rc[0] ? "l" : "r");
@@ -435,6 +469,11 @@ export function unwrap(b: Board, rootId: string) {
 export function outlineOf(b: Board, rootId: string): string {
   const t = buildTree(b, rootId);
   if (!t) return "";
-  const conv = (n: DNode): OTree => ({ text: String(n.el.text ?? ""), children: n.children.map(conv) });
+  const conv = (n: DNode): OTree => ({ text: t.kind.itemText?.(n.el) ?? String(n.el.text ?? ""), children: n.children.map(conv) });
   return toOutline(conv(t.root));
+}
+
+/** 図の木（FTA の計算などに使う） */
+export function treeOf(b: Board, rootId: string): DNode | null {
+  return buildTree(b, rootId)?.root ?? null;
 }

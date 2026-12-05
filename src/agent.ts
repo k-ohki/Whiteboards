@@ -647,11 +647,11 @@ const TOOLS = [
   },
   {
     name: "diagram_create",
-    description: "自動レイアウト図を作る。outline は字下げした箇条書き（Markdown。1 行目が中心）。座標はアプリが計算し、ノードの追加・変更のたびに配置し直す。x, y はルートの中心（省略時は画面の中央）。",
+    description: "自動レイアウト図（マインドマップ・故障の木）を作る。outline は字下げした箇条書き（Markdown。1 行目が中心・頂上事象）。座標はアプリが計算し、ノードの追加・変更のたびに配置し直す。x, y はルートの中心（省略時は画面の中央）。",
     inputSchema: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["mindmap"], default: "mindmap" },
+        kind: { type: "string", enum: ["mindmap", "fta"], default: "mindmap", description: "mindmap: マインドマップ / fta: 故障の木（上から下。項目に [AND] [OR] [2/3] [p=0.001] [未展開] を書ける）" },
         outline: { type: "string" },
         x: { type: "number" },
         y: { type: "number" },

@@ -13,7 +13,7 @@ const ARTIFACT_NOTE = `# このアーティファクトのボードを編集す�
   - db_write の op は set / merge / update / delete。フィールドを消すには値に {"__delete__": true} を書く（null ではない）。
   - get_context / get_layout / diagram_create / show はない。ユーザーの選択・表示範囲は分からないので、場所は空いている所を選ぶ。
   - 画像は upload_asset でアップロードし、src に "_blob/<id>" を書く。
-  - マインドマップは、ノード（dg 付きの shape）を書けば、ページを開いている人の画面で配置される。
+  - マインドマップ・故障の木は、ノード（dg 付きの shape）を書けば、ページを開いている人の画面で配置される（ゲート・線は画面側が作る）。
 - 書き込みのたびに、開いている人の画面が光り、Ctrl+Z で戻せる。ボードを作り直さず、変わる要素だけを書く。
 
 `;

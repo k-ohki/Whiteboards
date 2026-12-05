@@ -53,6 +53,7 @@ src/
                    ノードの追加・並べ替え・付け替え（dropNode）、取り込み（normalize）、Markdown 化
     types.ts       DiagramKind（size / layout / nodeStyle）と、データの持ち方の説明
     mindmap.ts     ツリー配置（右・左・両側、曲線 / 直角の枝）と放射配置（物理）
+    fta.ts         故障の木: 上から下の配置、ゲートの SVG、確率 Q、最小カットセット、アウトラインの [AND] [p=…] の読み書き
     force.ts       d3-force の設定（乱数の種固定・回数固定）と、矩形どうしの衝突の力
     measure.ts     canvas で文字を測り、ノードの大きさを決める（DOM の描画を待たない）
     outline.ts     字下げした箇条書き ⇔ 木
@@ -108,6 +109,10 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
   ドラッグ中のプレビュー（`liveRelax`）だけは今の位置から緩めるので、離したときに少し動く。
 - 枝は子ごとに 1 つ。同じ子・同じ type の枝は id を使い回す。消した直後に同じ id で別の type を作ることがあるので、render.ts は種類が変わった id の DOM を作り直す。
 - 直角の枝は `bends: ["h", n]` で、親子の高さが近くても直角に折る（bends なしで向かい合う 2 辺が 44px 未満だと斜めの直線になるため）。
+- 故障の木（fta）: ノードに `fta: {gate, k, t, p, r}`。ゲート（image、key `g:<id>`）・線（2 点のペン線。3 点以上は平滑化されるため）・確率の表示（text、`p:` / `q:`）は生成要素。
+  生成要素のキーは `<種類>:<ノード id>` か子の id（`DG.ownerOf` で持ち主を引く。ゲートを選ぶとその事象のプロパティを出す）。
+  役割（top / event / basic / undev）が変わったときだけ、`LayoutResult.patch` で形と色を変える（`fta.r` に今の役割）。人が変えた色は残る。
+  故障の木のノードには「＋」（クイック追加）を出さない（下のゲートと重なるため）。
 - 図の種類を足すときは: `DiagramKind` を実装して `KINDS` に登録、agent.ts の `diagram_create` の enum、agent-guide.ts、README を揃える。
   フロー図・電気図面のようなグラフは ELK（elkjs、動的 import）を使う予定。
 
