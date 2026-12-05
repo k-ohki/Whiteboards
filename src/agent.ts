@@ -38,6 +38,10 @@ export interface AgentHost {
   save(path?: string): Promise<string>;
   newBoard(title?: string): void;
   insertOrder(el: El): void;
+  /** 自動レイアウト図を配置し直す（書き込みの直後、version を確定する前に呼ぶ） */
+  relayout?(): void;
+  /** アウトラインから自動レイアウト図の要素を作る（ボードには入れない） */
+  diagramFromOutline?(kind: string, outline: string, at?: Pt): El[];
 }
 
 export interface Claim {
@@ -227,6 +231,8 @@ export class Agent {
         return this.dbStrReplace(a, who);
       case "get_layout":
         return this.getLayout(a);
+      case "diagram_create":
+        return this.diagramCreate(a, who);
       case "read_asset":
         return this.readAsset(String(a.id ?? ""));
       case "upload_asset":
@@ -543,11 +549,37 @@ export class Agent {
     }
 
     if (!boardChanged) this.host.abort(); // claim だけなら履歴に積まない
+    else this.host.relayout?.(); // 図のノードを足した・変えたなら、配置もエージェントの変更に含める
     const after = this.refresh(true);
     const results = (ops as any[]).map((o) => ({ path: o.path, version: this.version(String(o.path), after), exists: after.has(String(o.path)) }));
     if (boardChanged) this.host.changed([...touched], who, (ops as any[]).filter((o) => !String(o.path).startsWith("board/claim-")).length);
     this.host.drawClaims();
     return { ok: true, results };
+  }
+
+  /** アウトラインから自動レイアウト図（マインドマップ）を作る。座標の計算はアプリが行う */
+  private diagramCreate(a: any, who: string) {
+    if (this.readOnly) throw new Refusal("read_only", "読み取り専用モードです。ユーザーに AI パネルで書き込みを許可してもらってください。");
+    if (!this.host.diagramFromOutline) throw new Refusal("unsupported", "このアプリでは使えません");
+    this.refresh();
+    const outline = String(a.outline ?? "");
+    const at: Pt | undefined = typeof a.x === "number" && typeof a.y === "number" ? [a.x, a.y] : undefined;
+    const page = typeof a.page === "string" ? a.page : this.host.page();
+    const b = this.host.board();
+    if (!b.pages.some((p) => p.id === page && !p.gone)) throw new Refusal("bad_page", `page ${page} はありません`);
+    const els = this.host.diagramFromOutline(String(a.kind ?? "mindmap"), outline, at);
+    this.host.begin();
+    for (const el of els) {
+      if (page !== "p1") el.page = page;
+      b.els.set(el.id, el);
+      this.host.insertOrder(el);
+    }
+    this.host.relayout?.();
+    const after = this.refresh(true);
+    const ids = els.map((e) => e.id);
+    for (const e of b.els.values()) if (e.dg?.gen && e.dg.d === ids[0]) ids.push(e.id);
+    this.host.changed(ids, who, 1);
+    return { ok: true, root: els[0].id, ids, versions: Object.fromEntries(ids.map((id) => [`elements/${id}`, this.version(`elements/${id}`, after)])) };
   }
 }
 
@@ -612,6 +644,21 @@ const TOOLS = [
       type: "object",
       properties: { path: { type: "string" }, field: { type: "string" }, old_str: { type: "string" }, new_str: { type: "string" }, replace_all: { type: "boolean" }, ifVersion: { type: "number" } },
       required: ["path", "field", "old_str", "new_str"],
+    },
+  },
+  {
+    name: "diagram_create",
+    description: "自動レイアウト図を作る。outline は字下げした箇条書き（Markdown。1 行目が中心）。座標はアプリが計算し、ノードの追加・変更のたびに配置し直す。x, y はルートの中心（省略時は画面の中央）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["mindmap"], default: "mindmap" },
+        outline: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        page: { type: "string" },
+      },
+      required: ["outline"],
     },
   },
   {

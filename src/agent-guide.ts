@@ -84,6 +84,15 @@ export const GUIDE = String.raw`# Whiteboard Player — エージェント向け
 - 共通: groups（グループ id の配列。一緒に動く）、locked（true だと動かせない・変えられない）。
 - rotation: 回転（度、時計回り、中心まわり）。このアプリの拡張で、Claude の Whiteboard では無視される。矢印は回転した要素の外接箱につながる。
 
+## マインドマップ（自動レイアウト図）
+
+アプリが配置する図。座標を計算しない。
+- 新しく作る: diagram_create {outline: "中心\n- 枝\n  - 葉\n- 枝", x, y}（x, y はルートの中心。省略で画面中央）。
+- ノードを足す: db_write で {type: "shape", kind: "rounded", text, color, dg: {d: <ルート id>, p: <親 id>, o: <順>}} を set する。
+  x / y / w / h は書かなくてよい（書いても上書きされる）。色は親の枝に合わせる（第 1 階層は yellow〜purple、その下は hollow: true と stroke）。
+- 付け替え・並べ替えは dg.p / dg.o を update。消すときは子孫も消す。枝（dg.gen のある stroke / arrow）は作らない・触らない。アプリが作り直す。
+- ルートの diagram: {dir: right | left | both, edge: curve | elbow, mode: tree | organic, auto}。auto: false で自動配置を止める。
+
 ## ページ
 
 ページを作るのは頼まれたときだけ。board/pages を update で {pages: {p<新番号>: {name, at: <最大+1>}}}。
