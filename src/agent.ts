@@ -8,6 +8,7 @@
 // MCP のツール（tools/list, tools/call）はここで定義し、Rust の MCP サーバが中継する。
 
 import type { Board, El, Pt } from "./model";
+import { boardDocs, applyMeta, applyPages } from "./model";
 import type { Box } from "./geometry";
 import { boxUnion, intersects, contains } from "./geometry";
 import { GUIDE } from "./agent-guide";
@@ -94,16 +95,7 @@ export class Agent {
   // ---------------- ドキュメントの見え方 ----------------
 
   private docsOf(b: Board): Map<string, any> {
-    const docs = new Map<string, any>();
-    docs.set("board/meta", { v: 1, ...b.meta, title: b.title, order: b.order.filter((id) => b.els.has(id)) });
-    const pages: Record<string, any> = {};
-    for (const p of b.pages) pages[p.id] = p.gone ? { name: p.name, at: p.at, gone: true } : { name: p.name, at: p.at };
-    docs.set("board/pages", { ...b.pagesExtra, pages });
-    for (const [id, el] of b.els) {
-      const { id: _id, ...rest } = el;
-      docs.set(`elements/${id}`, rest);
-    }
-    for (const [k, v] of Object.entries(b.otherDocs)) docs.set(k, v);
+    const docs = boardDocs(b);
     for (const c of this.claims.values()) docs.set(`board/claim-${c.id}`, c.data);
     return docs;
   }
@@ -153,6 +145,13 @@ export class Agent {
       changed = true;
     }
     if (changed) this.host.drawClaims();
+  }
+
+  /** ほかの場所（アーティファクトのデータベース）で書かれた claim を受け取る。空なら消す */
+  externalClaim(id: string, data: Claim["data"] | null, who: string) {
+    if (!data || Object.keys(data).length === 0) this.claims.delete(id);
+    else this.claims.set(id, { id, data, who, at: Date.now() });
+    this.host.drawClaims();
   }
 
   /** 表示用: 今のページにある claim の枠（ワールド座標） */
@@ -502,7 +501,7 @@ export class Agent {
         if (path === "board/pages") {
           if (op === "delete") throw new Refusal("invalid", "board/pages は消せません");
           const next = op === "set" ? data : merge(clone(docs.get(path)), data);
-          applyPages(b, next);
+          try { applyPages(b, next); } catch (e) { throw new Refusal("invalid", (e as Error).message); }
           docs.set(path, next);
           return;
         }
@@ -648,11 +647,11 @@ const TOOLS = [
   },
   {
     name: "diagram_create",
-    description: "自動レイアウト図を作る。outline は字下げした箇条書き（Markdown。1 行目が中心）。座標はアプリが計算し、ノードの追加・変更のたびに配置し直す。x, y はルートの中心（省略時は画面の中央）。",
+    description: "自動レイアウト図（マインドマップ・故障の木）を作る。outline は字下げした箇条書き（Markdown。1 行目が中心・頂上事象）。座標はアプリが計算し、ノードの追加・変更のたびに配置し直す。x, y はルートの中心（省略時は画面の中央）。",
     inputSchema: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["mindmap"], default: "mindmap" },
+        kind: { type: "string", enum: ["mindmap", "fta"], default: "mindmap", description: "mindmap: マインドマップ / fta: 故障の木（上から下。項目に [AND] [OR] [2/3] [p=0.001] [未展開] を書ける）" },
         outline: { type: "string" },
         x: { type: "number" },
         y: { type: "number" },
@@ -708,31 +707,6 @@ function merge(t: any, patch: any): any {
     else t[k] = clone(v);
   }
   return t;
-}
-
-function applyMeta(b: Board, m: any) {
-  const { v: _v, title, order, ...rest } = m ?? {};
-  if (typeof title === "string") b.title = title;
-  if (Array.isArray(order)) {
-    const seen = new Set<string>();
-    const next: string[] = [];
-    for (const id of order) if (typeof id === "string" && b.els.has(id) && !seen.has(id)) { seen.add(id); next.push(id); }
-    for (const id of b.order) if (b.els.has(id) && !seen.has(id)) next.push(id);
-    b.order = next;
-  }
-  b.meta = rest;
-}
-
-function applyPages(b: Board, d: any) {
-  const { pages, ...extra } = d ?? {};
-  if (!isObj(pages)) throw new Refusal("invalid", "board/pages には pages（{<id>: {name, at}}）が必要");
-  const list = Object.entries(pages)
-    .filter(([, p]) => isObj(p))
-    .map(([id, p]: [string, any]) => ({ id, name: String(p.name ?? id), at: Number(p.at ?? 0), ...(p.gone ? { gone: true } : {}) }));
-  if (!list.some((p) => !p.gone)) throw new Refusal("invalid", "ページが 1 つは必要です");
-  list.sort((x, y) => x.at - y.at);
-  b.pages = list;
-  b.pagesExtra = extra;
 }
 
 function fullClone(b: Board) {

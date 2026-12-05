@@ -163,17 +163,24 @@ export function parseBoard(text: string): Board {
   return b;
 }
 
-export function serializeBoard(b: Board): string {
-  const docs: Record<string, any> = {};
-  docs["board/meta"] = { v: 1, ...b.meta, title: b.title, order: b.order.filter((id) => b.els.has(id)) };
+/** ボードを docs（パス → ドキュメント）にする。アーティファクトのデータベースと同じ形 */
+export function boardDocs(b: Board): Map<string, any> {
+  const docs = new Map<string, any>();
+  const order = b.order.filter((id) => b.els.has(id));
+  docs.set("board/meta", { v: 1, ...b.meta, title: b.title, order });
   const pages: Record<string, any> = {};
   for (const p of b.pages) pages[p.id] = p.gone ? { name: p.name, at: p.at, gone: true } : { name: p.name, at: p.at };
-  docs["board/pages"] = { ...b.pagesExtra, pages };
-  for (const id of docs["board/meta"].order as string[]) {
+  docs.set("board/pages", { ...b.pagesExtra, pages });
+  for (const id of new Set([...order, ...b.els.keys()])) {
     const { id: _id, ...rest } = b.els.get(id)!;
-    docs[`elements/${id}`] = rest;
+    docs.set(`elements/${id}`, rest);
   }
-  for (const [k, v] of Object.entries(b.otherDocs)) docs[k] = v;
+  for (const [k, v] of Object.entries(b.otherDocs)) docs.set(k, v);
+  return docs;
+}
+
+export function serializeBoard(b: Board): string {
+  const docs: Record<string, any> = Object.fromEntries(boardDocs(b));
 
   // 使われている asset だけ残す
   const used: Record<string, string> = {};
@@ -186,6 +193,33 @@ export function serializeBoard(b: Board): string {
   out.docs = docs;
   out.assets = used;
   return JSON.stringify(out, null, 1);
+}
+
+/** board/meta の中身をボードに当てる（order にない要素は今の順で後ろに残す） */
+export function applyMeta(b: Board, m: any) {
+  const { v: _v, title, order, ...rest } = m ?? {};
+  if (typeof title === "string") b.title = title;
+  if (Array.isArray(order)) {
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const id of order) if (typeof id === "string" && b.els.has(id) && !seen.has(id)) { seen.add(id); next.push(id); }
+    for (const id of b.order) if (b.els.has(id) && !seen.has(id)) next.push(id);
+    b.order = next;
+  }
+  b.meta = rest;
+}
+
+/** board/pages の中身をボードに当てる。不正なら Error */
+export function applyPages(b: Board, d: any) {
+  const { pages, ...extra } = d ?? {};
+  if (!isObj(pages)) throw new Error("board/pages には pages（{<id>: {name, at}}）が必要");
+  const list = Object.entries(pages)
+    .filter(([, p]) => isObj(p))
+    .map(([id, p]: [string, any]) => ({ id, name: String(p.name ?? id), at: Number(p.at ?? 0), ...(p.gone ? { gone: true } : {}) }));
+  if (!list.some((p) => !p.gone)) throw new Error("ページが 1 つは必要です");
+  list.sort((x, y) => x.at - y.at);
+  b.pages = list;
+  b.pagesExtra = extra;
 }
 
 export function pageOf(el: El): string {
@@ -201,6 +235,12 @@ export function nextId(b: Board, n = 1): string[] {
   return Array.from({ length: n }, (_, i) => `e${max + 1 + i}`);
 }
 
+/** true なら、手元にない _blob/<id> をアーティファクトのアセットとして読む */
+export let blobServed = false;
+export function setBlobServed(v: boolean) {
+  blobServed = v;
+}
+
 /** _blob/<id> などの画像参照を表示できる URL に解決する */
 export function resolveSrc(b: Board, src: unknown): string | null {
   if (typeof src !== "string" || !src) return null;
@@ -209,6 +249,8 @@ export function resolveSrc(b: Board, src: unknown): string | null {
   const m = /_blob\/([^/?#]+)/.exec(src);
   if (m && b.assets[m[1]]) return b.assets[m[1]];
   if (m && b.assets[`_blob/${m[1]}`]) return b.assets[`_blob/${m[1]}`];
+  // アーティファクト版: アーティファクトのアセット（/_blob/<id>）をそのまま読む
+  if (m && blobServed) return `/_blob/${m[1]}`;
   if (/^https?:\/\//.test(src)) return src;
   return null;
 }

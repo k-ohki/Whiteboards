@@ -1,6 +1,7 @@
 // Whiteboard Player — Claude Whiteboard の書き出しを再生・編集するアプリ
 
-import { Board, El, emptyBoard, parseBoard, serializeBoard, pageOf, nextId, snapshot, restore, Snapshot, Pt } from "./model";
+import { Board, El, emptyBoard, parseBoard, serializeBoard, pageOf, nextId, snapshot, restore, Snapshot, Pt, setBlobServed } from "./model";
+import { ArtifactSync, SyncStatus, inlineServedAssets } from "./artifact";
 import { Renderer, rotationOf } from "./render";
 import { Box, Side, boxUnion, intersects, contains, rotatePt, normDeg } from "./geometry";
 import { FILLS, INKS, FILL_NAMES, INK_NAMES, textSize, fillColor, sectionFill } from "./theme";
@@ -9,7 +10,10 @@ import { exportWorld, ExportFormat } from "./export";
 import { htmlTitle } from "./markdown";
 import * as io from "./io";
 import { Agent, AgentHost } from "./agent";
+import { PageChat } from "./ai-chat";
 import * as DG from "./diagrams";
+import * as FTA from "./diagrams/fta";
+import type { DNode as DG_DNode } from "./diagrams/types";
 import sampleText from "../samples/sample.whiteboard.json?raw";
 
 // ---------------- 状態 ----------------
@@ -43,6 +47,8 @@ const marqueeEl = $("#marquee");
 const titleInput = $<HTMLInputElement>("#title");
 let agent: Agent | null = null;
 let editingId: string | null = null;
+/** アーティファクト版でデータベースと同期しているとき */
+let sync: ArtifactSync | null = null;
 
 const R = new Renderer(
   world,
@@ -177,7 +183,9 @@ function drawOverlay() {
         const [x, y] = elPoint(el.id, 1, 0, 18, -18);
         addDiv("handle rot", x, y, (h) => { h.dataset.rot = el.id; h.title = "回転（Shift で 15° ずつ）"; });
       }
-      if (el.type === "shape" || el.type === "note") {
+      // 故障の木のノードは、下にゲートがあるので「＋」を出さない（＋子 / Tab で足す）
+      const ftaNode = DG.rootIdOf(el) && DG.optsOf(S.board.els.get(DG.rootIdOf(el)!)!).kind === "fta";
+      if ((el.type === "shape" || el.type === "note") && !ftaNode) {
         for (const [side, rx, ry, ox, oy] of [["top", 0.5, 0, 0, -30], ["right", 1, 0.5, 30, 0], ["bottom", 0.5, 1, 0, 30], ["left", 0, 0.5, -30, 0]] as [string, number, number, number, number][]) {
           const [x, y] = elPoint(el.id, rx, ry, ox, oy);
           addDiv("plus", x, y, (h) => { h.dataset.plus = side; h.dataset.id = el.id; h.textContent = "+"; h.title = "隣に追加（Ctrl+矢印キー）"; });
@@ -283,6 +291,7 @@ function markDirty() {
     S.dirty = true;
     updateTitleBar();
   }
+  sync?.schedule();
 }
 
 function undoRedo(from: Snapshot[], to: Snapshot[]) {
@@ -329,21 +338,35 @@ function loadBoard(b: Board, path: string | null) {
 function openText(text: string, path: string | null) {
   try {
     loadBoard(parseBoard(text), path);
+    if (sync) markDirty(); // アーティファクト版: 読み込んだ内容でデータベースを置き換える
     toast(`${S.board.els.size} 個の要素を読み込みました`);
   } catch (e) {
     toast("読み込めませんでした: " + (e as Error).message);
   }
 }
 
+/** 開く・新規の前の確認。アーティファクト版では、ボードを置き換えてよいかを聞く */
+async function confirmReplace(): Promise<boolean> {
+  if (sync) {
+    if (sync.readOnly) {
+      toast("このボードを変更する権限がありません");
+      return false;
+    }
+    return !S.board.els.size || io.askYesNo("今のボードを置き換えますか？\nこのアーティファクトを開いているほかの人にも反映されます。元に戻すには Ctrl+Z を使います。");
+  }
+  return !S.dirty || io.askYesNo("保存していない変更を破棄して開きますか？");
+}
+
 async function cmdOpen() {
-  if (S.dirty && !(await io.askYesNo("保存していない変更を破棄して開きますか？"))) return;
+  if (!(await confirmReplace())) return;
   const r = await io.pickOpen();
   if (r) openText(r.text, r.path);
 }
 
 async function cmdNew() {
-  if (S.dirty && !(await io.askYesNo("保存していない変更を破棄しますか？"))) return;
+  if (!(await confirmReplace())) return;
   loadBoard(emptyBoard(), null);
+  if (sync) markDirty();
 }
 
 function suggestedName() {
@@ -351,9 +374,20 @@ function suggestedName() {
 }
 
 async function cmdSave(as = false) {
+  if (io.isArtifact) {
+    // アーティファクト版は自動で保存される。ここでは JSON を書き出す
+    try {
+      const b = { ...S.board, assets: { ...S.board.assets } };
+      await inlineServedAssets(b);
+      if (await io.download(suggestedName(), serializeBoard(b))) toast("JSON を書き出しました");
+    } catch (e) {
+      toast("書き出せませんでした: " + (e as Error).message);
+    }
+    return;
+  }
   const text = serializeBoard(S.board);
   if (!io.isTauri) {
-    io.download(suggestedName(), text);
+    await io.download(suggestedName(), text);
     S.dirty = false;
     updateTitleBar();
     return;
@@ -375,8 +409,8 @@ async function cmdSave(as = false) {
 }
 
 function updateTitleBar() {
-  $("#dirty").classList.toggle("on", S.dirty);
-  const name = S.path ? S.path.split(/[\\/]/).pop() : "未保存";
+  $("#dirty").classList.toggle("on", S.dirty && !sync);
+  const name = sync ? "アーティファクト" : S.path ? S.path.split(/[\\/]/).pop() : "未保存";
   io.setWindowTitle(`${S.dirty ? "● " : ""}${S.board.title} — ${name}`);
 }
 
@@ -1915,7 +1949,7 @@ viewport.addEventListener("drop", async (e) => {
   if (!f) return;
   if (f.type.startsWith("image/")) return void insertImage(f, toWorld(e.clientX, e.clientY));
   if (f.name.endsWith(".json") || f.type === "application/json") {
-    if (S.dirty && !(await io.askYesNo("保存していない変更を破棄して開きますか？"))) return;
+    if (!(await confirmReplace())) return;
     openText(await f.text(), null);
   }
 });
@@ -2145,7 +2179,9 @@ function drawProps() {
     btn("↻", "まとめて 90° 回転", () => rotateSelBy(90));
     sep();
   }
-  if (els.length === 1 && DG.rootIdOf(els[0])) diagramProps(els[0], btn, addLabel, sep);
+  // 図のノード（FTA のゲートを選んだときは、その事象）
+  const dgEl = els.length === 1 ? (DG.rootIdOf(els[0]) ? els[0] : DG.ownerOf(S.board, els[0])) : null;
+  if (dgEl && DG.rootIdOf(dgEl)) diagramProps(dgEl, btn, addLabel, sep);
   btn("⧉", "複製 (Ctrl+D)", () => cmdDuplicate());
   btn("前面", "最前面へ (])", () => cmdOrder(true));
   btn("背面", "最背面へ ([)", () => cmdOrder(false));
@@ -2270,7 +2306,10 @@ titleInput.addEventListener("change", () => {
 titleInput.addEventListener("keydown", (e) => { if (e.key === "Enter") titleInput.blur(); });
 $("#empty").addEventListener("dblclick", (e) => e.stopPropagation());
 $("#empty").insertAdjacentHTML("beforeend", `<p><button id="open-sample">サンプルを開く</button></p>`);
-$("#open-sample").addEventListener("click", (e) => { e.stopPropagation(); openText(sampleText, null); });
+$("#open-sample").addEventListener("click", async (e) => {
+  e.stopPropagation();
+  if (await confirmReplace()) openText(sampleText, null);
+});
 $("#empty").addEventListener("pointerdown", (e) => e.stopPropagation());
 document.addEventListener("wb:layout", () => drawOverlay());
 window.addEventListener("resize", () => drawOverlay());
@@ -2413,10 +2452,10 @@ function diagramAddOutline(id: string, text: string): boolean {
   return true;
 }
 
-function diagramCreate(outline: string) {
-  const tree = DG.parseOutline(outline);
+function diagramCreate(outline: string, kind = "mindmap") {
+  const tree = DG.parseOutline(outline, kind === "fta" ? "頂上事象" : undefined);
   if (!tree) return;
-  const els = DG.createFromOutline(S.board, "mindmap", tree, centerWorld());
+  const els = DG.createFromOutline(S.board, kind, tree, centerWorld());
   commit(() => {
     addElements(els);
     select([els[0].id]);
@@ -2431,27 +2470,46 @@ function diagramCreate(outline: string) {
 }
 
 const DG_SAMPLE = "中心テーマ\n- アイデア\n  - 詳しく\n- 課題\n- 次にやること";
+const FTA_SAMPLE = [
+  "システムが停止する [OR]",
+  "- 電源を失う [AND]",
+  "  - 商用電源の停電 [p=0.01]",
+  "  - 非常用発電機が起動しない [OR]",
+  "    - 燃料切れ [p=0.005]",
+  "    - 起動装置の故障 [p=0.002]",
+  "- 制御装置の故障 [p=0.001]",
+  "- 冷却が止まる [2/3]",
+  "  - ポンプ A の故障 [p=0.02]",
+  "  - ポンプ B の故障 [p=0.02]",
+  "  - ポンプ C の故障 [p=0.02]",
+  "- 誤操作 [未展開] [p=0.0005]",
+].join("\n");
 
 function diagramMenu(anchor: HTMLElement) {
   openMenu(anchor, [
     { label: "新しいマインドマップ", run: () => diagramCreate(DG_SAMPLE) },
-    { label: "アウトラインから作成…", run: () => outlineDialog() },
+    { label: "マインドマップをアウトラインから作成…", run: () => outlineDialog("mindmap") },
+    { label: "新しい故障の木（FTA）", run: () => diagramCreate(FTA_SAMPLE, "fta") },
+    { label: "故障の木をアウトラインから作成…", run: () => outlineDialog("fta") },
   ]);
 }
 
-function outlineDialog() {
+function outlineDialog(kind = "mindmap") {
+  const isFta = kind === "fta";
   const wrap = document.createElement("div");
   wrap.className = "dg-dialog";
   wrap.innerHTML =
-    `<div class="dg-box" role="dialog" aria-label="アウトラインから作成"><h3>アウトラインから作成</h3>` +
-    `<p>字下げした箇条書き（Markdown）を貼り付けてください。1 行目が中心になります。</p>` +
+    `<div class="dg-box" role="dialog" aria-label="アウトラインから作成"><h3>${isFta ? "故障の木をアウトラインから作成" : "アウトラインから作成"}</h3>` +
+    (isFta
+      ? `<p>字下げした箇条書きを貼り付けてください。1 行目が頂上事象です。[AND] [OR] [2/3] [XOR] [禁止] [PAND] でゲート、[p=0.001] で基本事象の確率、[未展開] で未展開事象になります（ゲートの既定は OR）。</p>`
+      : `<p>字下げした箇条書き（Markdown）を貼り付けてください。1 行目が中心になります。</p>`) +
     `<textarea rows="12" spellcheck="false"></textarea>` +
     `<div class="dg-actions"><button type="button" data-a="cancel">キャンセル</button><button type="button" data-a="ok" class="primary">作成</button></div></div>`;
   document.body.appendChild(wrap);
   const ta = wrap.querySelector("textarea")!;
-  ta.value = DG_SAMPLE;
+  ta.value = isFta ? FTA_SAMPLE : DG_SAMPLE;
   const close = () => { wrap.remove(); viewport.focus(); };
-  const ok = () => { const v = ta.value; close(); diagramCreate(v); };
+  const ok = () => { const v = ta.value; close(); diagramCreate(v, kind); };
   wrap.addEventListener("click", (e) => {
     const a = (e.target as HTMLElement).dataset.a;
     if (a === "ok") ok();
@@ -2516,6 +2574,7 @@ function diagramProps(el: El, btn: (label: string, title: string, fn: () => void
   if (!root) return;
   const o = DG.optsOf(root);
   const setOpt = (k: string, v: unknown) => commit(() => { root.diagram = { ...root.diagram, [k]: v }; });
+  if (o.kind === "fta") return ftaProps(el, root, btn, addLabel, sep);
   addLabel("マインドマップ");
   btn("＋子", "子を追加 (Tab)", () => diagramAdd(el.id, "child"));
   if (el.id !== rid) btn("＋兄弟", "兄弟を追加 (Enter)", () => diagramAdd(el.id, "sibling"));
@@ -2538,6 +2597,144 @@ function diagramProps(el: El, btn: (label: string, title: string, fn: () => void
   });
   btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
   sep();
+}
+
+// ---------- 故障の木（FTA） ----------
+
+function findNode(root: DG_DNode | null, id: string): DG_DNode | null {
+  if (!root) return null;
+  if (root.id === id) return root;
+  for (const c of root.children) {
+    const r = findNode(c, id);
+    if (r) return r;
+  }
+  return null;
+}
+
+function ftaProps(el: El, root: El, btn: (label: string, title: string, fn: () => void, on?: boolean) => HTMLButtonElement, addLabel: (t: string) => void, sep: () => void) {
+  const box = $("#props");
+  const rid = root.id;
+  const tree = DG.treeOf(S.board, rid);
+  const node = findNode(tree, el.id);
+  const f = FTA.ftaOf(el);
+  const setFta = (k: string, v: unknown) => commit(() => {
+    const next = { ...FTA.ftaOf(el), [k]: v };
+    if (v === undefined) delete next[k];
+    el.fta = next;
+  });
+  addLabel("故障の木");
+  btn("＋子", "下に事象を追加 (Tab)", () => diagramAdd(el.id, "child"));
+  if (el.id !== rid) btn("＋兄弟", "隣に事象を追加 (Enter)", () => diagramAdd(el.id, "sibling"));
+  sep();
+  if (node?.children.length) {
+    addLabel("ゲート");
+    const g = FTA.gateOf(el);
+    for (const x of FTA.GATES) btn(x.label, x.title, () => setFta("gate", x.id), g === x.id);
+    if (g === "kofn") {
+      const inp = document.createElement("input");
+      inp.type = "number";
+      inp.className = "rot-input";
+      inp.min = "1";
+      inp.max = String(node.children.length);
+      inp.title = "k（何個以上で起きるか）";
+      inp.value = String(FTA.kOf(el, node.children.length));
+      inp.onchange = () => setFta("k", Math.max(1, Math.min(node.children.length, Math.round(Number(inp.value) || 1))));
+      box.appendChild(inp);
+      addLabel(`/ ${node.children.length}`);
+    }
+  } else if (el.id !== rid) {
+    addLabel("事象");
+    btn("基本", "基本事象（楕円）", () => setFta("t", undefined), f.t !== "undev");
+    btn("未展開", "未展開事象（ひし形）", () => setFta("t", "undev"), f.t === "undev");
+    addLabel("p");
+    const inp = document.createElement("input");
+    inp.className = "p-input";
+    inp.placeholder = "確率";
+    inp.title = "発生確率（0〜1。例: 0.001 や 1e-4）";
+    inp.value = f.p !== undefined ? String(f.p) : "";
+    inp.onchange = () => {
+      const v = inp.value.trim();
+      const n = Number(v);
+      if (!v) return setFta("p", undefined);
+      if (!Number.isFinite(n) || n < 0 || n > 1) return toast("確率は 0〜1 の数で入れてください");
+      setFta("p", n);
+    };
+    inp.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") inp.blur(); });
+    box.appendChild(inp);
+  }
+  if (node) {
+    const q = FTA.probability(node);
+    if (q !== null && node.children.length) addLabel(`Q = ${FTA.fmtP(q)}`);
+  }
+  sep();
+  btn("カットセット", "頂上事象の最小カットセットを出す", () => showCutSets(rid));
+  btn("MD", "アウトライン（Markdown）をコピー", () => {
+    void navigator.clipboard?.writeText(DG.outlineOf(S.board, rid)).then(() => toast("アウトラインをコピーしました"), () => toast("コピーできませんでした"));
+  });
+  const o = DG.optsOf(root);
+  btn(o.auto === false ? "自動 OFF" : "自動", "自動レイアウトのオン・オフ", () => commit(() => { root.diagram = { ...root.diagram, auto: o.auto === false }; }), o.auto !== false);
+  btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
+  sep();
+}
+
+/** 最小カットセットのダイアログ */
+function showCutSets(rid: string) {
+  const tree = DG.treeOf(S.board, rid);
+  if (!tree) return;
+  const { sets, truncated } = FTA.cutSets(tree);
+  // 基本事象の確率（同じ文字は同じ事象）
+  const pOf = new Map<string, number>();
+  const walk = (n: DG_DNode) => {
+    if (!n.children.length) {
+      const p = FTA.ftaOf(n.el).p;
+      const k = String(n.el.text ?? n.id).replace(/\s+/g, " ").trim() || n.id;
+      if (typeof p === "number") pOf.set(k, p);
+    }
+    n.children.forEach(walk);
+  };
+  walk(tree);
+  const rows = sets.map((s) => {
+    const p = s.every((x) => pOf.has(x)) ? s.reduce((a, x) => a * pOf.get(x)!, 1) : null;
+    return { s, p };
+  }).sort((a, b) => a.s.length - b.s.length || (b.p ?? -1) - (a.p ?? -1));
+  const q = FTA.probability(tree);
+  const text = [
+    `頂上事象: ${String(tree.el.text ?? "")}`,
+    q !== null ? `頂上事象の確率 Q = ${FTA.fmtP(q)}（事象は独立と仮定）` : "",
+    `最小カットセット ${rows.length} 件${truncated ? "（多すぎるため途中まで）" : ""}`,
+    ...rows.map((r, i) => `${i + 1}. {${r.s.join(", ")}}${r.p !== null ? `  p = ${FTA.fmtP(r.p)}` : ""}`),
+  ].filter(Boolean).join("\n");
+  const wrap = document.createElement("div");
+  wrap.className = "dg-dialog";
+  const boxEl = document.createElement("div");
+  boxEl.className = "dg-box";
+  boxEl.setAttribute("role", "dialog");
+  const h = document.createElement("h3");
+  h.textContent = `最小カットセット（${rows.length} 件）`;
+  const note = document.createElement("p");
+  note.textContent = "頂上事象を起こす、基本事象の最小の組です。1 つだけの組は単一故障点です。同じ文字の基本事象は同じ事象として扱い、XOR は OR として数えます。";
+  const pre = document.createElement("pre");
+  pre.className = "cut-sets";
+  pre.textContent = text;
+  const act = document.createElement("div");
+  act.className = "dg-actions";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.textContent = "コピー";
+  copy.onclick = () => void navigator.clipboard?.writeText(text).then(() => toast("コピーしました"), () => toast("コピーできませんでした"));
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "primary";
+  close.textContent = "閉じる";
+  const done = () => { wrap.remove(); viewport.focus(); };
+  close.onclick = done;
+  wrap.addEventListener("click", (e) => { if (e.target === wrap) done(); });
+  wrap.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Escape") done(); });
+  act.append(copy, close);
+  boxEl.append(h, note, pre, act);
+  wrap.appendChild(boxEl);
+  document.body.appendChild(wrap);
+  close.focus();
 }
 
 // ---------------- 消しゴム ----------------
@@ -3035,7 +3232,7 @@ function exportMenu(anchor: HTMLElement) {
 let backupStamp = "";
 
 async function backupTick() {
-  if (!S.dirty) return;
+  if (!S.dirty || io.isArtifact) return;
   const text = serializeBoard(S.board);
   const stamp = String(text.length) + ":" + S.undo.length + ":" + S.board.els.size;
   if (stamp === backupStamp) return;
@@ -3052,6 +3249,7 @@ async function clearBackup() {
 }
 
 async function offerRestore() {
+  if (io.isArtifact) return;
   let raw: string | null = null;
   try { raw = await io.backupRead(); } catch {}
   if (!raw) return;
@@ -3241,13 +3439,7 @@ const host: AgentHost = {
     titleInput.value = S.board.title;
     markDirty();
     renderAll();
-    for (const id of ids) {
-      const d = R.nodes.get(id)?.dom;
-      if (!d) continue;
-      d.classList.remove("agent-flash");
-      void d.offsetWidth;
-      d.classList.add("agent-flash");
-    }
+    flash(ids);
     if (count) toast(`${who} が ${count} 件変更しました（Ctrl+Z で戻せます）`);
   },
   boxOf: (id) => R.boxOf(id),
@@ -3266,10 +3458,11 @@ const host: AgentHost = {
     loadBoard(parseBoard(text), path);
   },
   async readText(path) {
-    if (!io.isTauri) throw new Error("ブラウザ版ではファイルを開けません");
+    if (!io.isTauri) throw new Error(sync ? "アーティファクト版ではファイルを開けません。JSON はユーザーに「開く」で読み込んでもらってください" : "ブラウザ版ではファイルを開けません");
     return io.readText(path);
   },
   async save(path) {
+    if (sync) return "（アーティファクトのデータベースに自動で保存されます）";
     if (!io.isTauri) throw new Error("ブラウザ版では保存できません");
     const p = path ?? S.path;
     if (!p) throw new Error("まだ保存先がありません。path を指定してください");
@@ -3284,6 +3477,7 @@ const host: AgentHost = {
     const b = emptyBoard();
     if (title) b.title = title;
     loadBoard(b, null);
+    if (sync) markDirty();
   },
   insertOrder: (el) => insertOrder(el),
   relayout: () => void DG.relayoutAll(S.board),
@@ -3303,19 +3497,30 @@ try {
 } catch {}
 agent.onActivity = () => {
   drawAgentButton();
-  if (!$("#ai-panel").hidden) drawAgentPanel();
+  if (!$("#ai-panel").hidden) drawAgentLog();
 };
 setInterval(() => {
   drawAgentButton();
   if (agent?.claims.size) drawOverlay();
 }, 5000);
 
+/** 変わった要素を一瞬光らせる */
+function flash(ids: string[]) {
+  for (const id of ids) {
+    const d = R.nodes.get(id)?.dom;
+    if (!d) continue;
+    d.classList.remove("agent-flash");
+    void d.offsetWidth;
+    d.classList.add("agent-flash");
+  }
+}
+
 let agentInfo: { url: string; token: string; exe: string; config: string } | null = null;
 
 function drawAgentButton() {
   const dot = $("#ai-dot");
   const a = agent!;
-  dot.className = !a.enabled ? "off" : Date.now() - a.lastSeen < 15_000 ? "live" : "idle";
+  dot.className = !a.enabled ? "off" : chat?.running || Date.now() - a.lastSeen < 15_000 ? "live" : "idle";
   $("#ai-btn").title = !a.enabled ? "エージェント接続: オフ" : a.lastClient ? `最後の接続: ${a.lastClient}` : "エージェント接続: 待機中";
 }
 
@@ -3366,8 +3571,18 @@ function drawAgentPanel() {
     p.appendChild(row);
   };
 
-  sec("接続のしかた（MCP）");
-  if (!io.isTauri) {
+  if (io.isArtifact) {
+    drawChat(p, sec);
+    sec("チャットの Claude から");
+    const n = document.createElement("p");
+    n.className = "ai-note";
+    n.textContent = "claude.ai のチャットで、このアーティファクトのリンクを付けて頼むと、Claude はアーティファクトのデータベース（db_get / db_list / db_write）でこのボードを直接編集します。開いている画面にはすぐ反映され、Ctrl+Z で戻せます。上の切り替えは、このパネルの Claude だけに効きます。";
+    p.appendChild(n);
+    snippet("頼み方の例", "このアーティファクトのホワイトボードに、〇〇の流れ図を追加して: <アーティファクトのリンク>");
+  } else sec("接続のしかた（MCP）");
+  if (io.isArtifact) {
+    // 外から MCP で接続する方法はない
+  } else if (!io.isTauri) {
     const n = document.createElement("p");
     n.className = "ai-note";
     n.textContent = "ブラウザ版では外部から接続できません。デスクトップアプリ（Tauri）で使えます。";
@@ -3388,28 +3603,117 @@ function drawAgentPanel() {
   }
 
   sec("最近の操作");
-  if (!a.log.length) {
-    const n = document.createElement("p");
-    n.className = "ai-note";
-    n.textContent = "まだありません";
-    p.appendChild(n);
-  }
   const ul = document.createElement("ul");
   ul.className = "ai-log";
+  ul.id = "ai-log";
+  p.appendChild(ul);
+  drawAgentLog();
+}
+
+function drawAgentLog() {
+  const ul = document.getElementById("ai-log");
+  if (!ul) return;
+  ul.replaceChildren();
+  const a = agent!;
+  if (!a.log.length) {
+    const li = document.createElement("li");
+    li.textContent = "まだありません";
+    ul.appendChild(li);
+  }
   for (const e of a.log.slice(0, 20)) {
     const li = document.createElement("li");
     li.className = e.ok ? "" : "ng";
     li.textContent = `${new Date(e.at).toLocaleTimeString()}  ${e.who}  ${e.tool}${e.summary ? "  " + e.summary : ""}`;
     ul.appendChild(li);
   }
-  p.appendChild(ul);
+}
+
+// ---------- アーティファクト版: パネルの中で Claude に頼む ----------
+
+let chat: PageChat | null = null;
+let chatBox: HTMLDivElement | null = null; // 作り直さず使い回す（入力中の文字を消さないため）
+let chatSampleChecked = false;
+
+async function initChat() {
+  if (chatSampleChecked) return;
+  chatSampleChecked = true;
+  const sample = await io.cap<any>("sample");
+  if (!sample) return;
+  chat = new PageChat(agent!, sample, () => { drawChatLog(); drawAgentButton(); });
+  if (!$("#ai-panel").hidden) drawAgentPanel();
+}
+
+function drawChat(p: HTMLElement, sec: (t: string) => void) {
+  sec("このパネルで Claude に頼む");
+  if (!chat || chat.disabled) {
+    const n = document.createElement("p");
+    n.className = "ai-note";
+    n.textContent = !chatSampleChecked ? "準備中…" : chat?.disabled ? "この表示では、ページから Claude を使えません。" : "この表示では、ページから Claude を使えません（claude.ai の中で開いてください）。";
+    p.appendChild(n);
+    return;
+  }
+  if (!chatBox) {
+    chatBox = document.createElement("div");
+    const log = document.createElement("div");
+    log.className = "ai-chat";
+    log.id = "ai-chat-log";
+    const row = document.createElement("div");
+    row.className = "ai-chat-row";
+    const ta = document.createElement("textarea");
+    ta.placeholder = "例: 選んでいるブロックの右に、次の工程を 3 つ矢印でつないで";
+    ta.rows = 2;
+    const go = document.createElement("button");
+    go.className = "primary";
+    go.id = "ai-chat-go";
+    const send = () => {
+      if (chat!.running) return chat!.stop();
+      const t = ta.value.trim();
+      if (!t) return;
+      ta.value = "";
+      void chat!.send(t);
+    };
+    go.onclick = send;
+    ta.addEventListener("keydown", (e) => {
+      e.stopPropagation(); // ボードのショートカットに渡さない
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    });
+    const clr = document.createElement("button");
+    clr.textContent = "消去";
+    clr.title = "会話を消す";
+    clr.onclick = () => chat!.clear();
+    row.append(ta, go, clr);
+    const note = document.createElement("p");
+    note.className = "ai-note";
+    note.textContent = "あなたの Claude の利用枠を使います。最初に許可を求められます。";
+    chatBox.append(log, row, note);
+  }
+  p.appendChild(chatBox);
+  drawChatLog();
+}
+
+function drawChatLog() {
+  const log = document.getElementById("ai-chat-log");
+  const go = document.getElementById("ai-chat-go");
+  if (go) go.textContent = chat?.running ? "停止" : "送信";
+  if (!log || !chat) return;
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.replaceChildren(...chat.msgs.map((m) => {
+    const d = document.createElement("div");
+    d.className = `ai-msg ${m.role}`;
+    d.textContent = m.role === "tool" ? "⚙ " + m.text : m.text;
+    return d;
+  }));
+  if (atEnd) log.scrollTop = log.scrollHeight;
 }
 
 $("#ai-btn").addEventListener("click", (e) => {
   e.stopPropagation();
   const p = $("#ai-panel");
   p.hidden = !p.hidden;
-  if (!p.hidden) drawAgentPanel();
+  if (!p.hidden) {
+    drawAgentPanel();
+    if (io.isArtifact) void initChat();
+  }
 });
 document.addEventListener("pointerdown", (e) => {
   const p = $("#ai-panel");
@@ -3444,9 +3748,84 @@ drawAgentButton();
 
 io.onCloseRequested(() => S.dirty);
 
+// ---------------- アーティファクト版（データベースと同期） ----------------
+
+const SYNC_TEXT: Record<SyncStatus, string> = {
+  connecting: "読み込み中…",
+  syncing: "保存中…",
+  synced: "保存済み",
+  offline: "接続できません",
+  readonly: "閲覧のみ",
+  error: "保存できません",
+};
+
+function setSync(st: SyncStatus, detail?: string) {
+  const el = $("#sync");
+  el.hidden = false;
+  el.textContent = SYNC_TEXT[st] + (detail && st === "syncing" ? ` ${detail}` : "");
+  el.title = detail ?? "";
+  el.classList.toggle("bad", st === "offline" || st === "error");
+  if (st === "synced" || st === "readonly") {
+    S.dirty = false;
+    updateTitleBar();
+  }
+  if (st === "error" && detail) toast(detail);
+}
+
+async function startArtifact() {
+  setBlobServed(true);
+  // ファイルの代わりに、アーティファクトのデータベースに自動で保存する
+  const btn = (cmd: string) => document.querySelector<HTMLButtonElement>(`#topbar [data-cmd="${cmd}"]`)!;
+  btn("save").textContent = "JSON";
+  btn("save").title = "JSON ファイルに書き出す（Ctrl+S）";
+  btn("open").title = "JSON を読み込んで、このボードを置き換える (Ctrl+O)";
+  btn("new").title = "ボードを空にする";
+  btn("saveAs").hidden = true;
+  $("#empty p").textContent = "ボードは空です。「開く」で書き出しファイル（.json）を読み込むか、チャットの Claude にこのアーティファクトのボードを編集するよう頼めます。";
+  setSync("connecting");
+
+  const db = await io.cap("db");
+  if (!db) {
+    setSync("error", "データベースを使えないため、このボードは保存されません");
+    return;
+  }
+  const [assets, user] = await Promise.all([io.cap("assets"), io.cap<any>("user")]);
+  let remoteStates = new Map<string, any>();
+  sync = new ArtifactSync(db, assets, {
+    board: () => S.board,
+    busy: () => !!drag || !!editor,
+    loaded(b) {
+      loadBoard(b, null);
+    },
+    beforeRemote() {
+      pushHistory();
+      remoteStates = new Map([...S.board.els].map(([id, e]) => [id, e.state]));
+    },
+    afterRemote(ids, count) {
+      for (const [id, e] of S.board.els) if (e.type === "html" && remoteStates.get(id) !== e.state) R.pushState(id, e.state);
+      for (const id of [...S.sel]) if (!S.board.els.has(id)) S.sel.delete(id);
+      if (!S.board.pages.some((p) => p.id === S.page && !p.gone)) S.page = firstPage();
+      titleInput.value = S.board.title;
+      updateTitleBar();
+      renderAll();
+      flash(ids);
+      if (count) toast(`ボードが ${count} 件更新されました（Ctrl+Z で戻せます）`);
+    },
+    claim: (id, data) => agent?.externalClaim(id, data, "Claude"),
+    status: setSync,
+    insertOrder: (el) => insertOrder(el),
+    toast,
+  });
+  try {
+    if (user && (await user.can?.("data.write")) === false) sync.readOnly = true;
+  } catch {}
+  sync.start();
+}
+
 (async () => {
   renderAll();
   fit();
+  if (io.isArtifact) return void startArtifact();
   offerRestore();
   const p = await io.initialFile();
   if (p) {

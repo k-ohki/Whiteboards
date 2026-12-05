@@ -93,6 +93,17 @@ export const GUIDE = String.raw`# Whiteboard Player — エージェント向け
 - 付け替え・並べ替えは dg.p / dg.o を update。消すときは子孫も消す。枝（dg.gen のある stroke / arrow）は作らない・触らない。アプリが作り直す。
 - ルートの diagram: {dir: right | left | both, edge: curve | elbow, mode: tree | organic, auto}。auto: false で自動配置を止める。
 
+## 故障の木（FTA、自動レイアウト図）
+
+上から下へ広がる木。アプリが配置し、ゲート・線・確率の表示（dg.gen の image / stroke / text）を作る。座標を計算しない。
+- 新しく作る: diagram_create {kind: "fta", outline}。1 行目が頂上事象、字下げが下位の事象。
+  項目の後ろに [AND] [OR] [2/3]（k/n）[XOR] [禁止] [PAND] でその事象の下のゲート（既定 OR）、
+  [p=0.001] で基本事象の確率、[未展開] で未展開事象（ひし形）。子のない項目は基本事象（楕円）。
+- ノードの拡張フィールド fta: {gate?: "or" | "and" | "kofn" | "xor" | "inhibit" | "pand", k?: 数, t?: "undev", p?: 確率}。
+  ゲートや確率を変えるときは fta を update する。r（役割）はアプリが管理するので書かない。
+- ノードを足す: {type: "shape", text, fta: {}, dg: {d: <ルート id>, p: <親 id>, o: <順>}} を set（形・色・位置はアプリが決める）。
+- 頂上事象の確率 Q は、基本事象の p から独立と仮定して計算され、ゲートの右に出る。
+
 ## ページ
 
 ページを作るのは頼まれたときだけ。board/pages を update で {pages: {p<新番号>: {name, at: <最大+1>}}}。
