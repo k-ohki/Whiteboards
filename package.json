@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
     "app:dev": "tauri dev",
-    "app:build": "tauri build"
+    "app:build": "tauri build",
+    "build:artifact": "tsc --noEmit && vite build --mode artifact"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

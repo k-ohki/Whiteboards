@@ -1,6 +1,7 @@
 // Whiteboard Player — Claude Whiteboard の書き出しを再生・編集するアプリ
 
-import { Board, El, emptyBoard, parseBoard, serializeBoard, pageOf, nextId, snapshot, restore, Snapshot, Pt } from "./model";
+import { Board, El, emptyBoard, parseBoard, serializeBoard, pageOf, nextId, snapshot, restore, Snapshot, Pt, setBlobServed } from "./model";
+import { ArtifactSync, SyncStatus, inlineServedAssets } from "./artifact";
 import { Renderer, rotationOf } from "./render";
 import { Box, Side, boxUnion, intersects, contains, rotatePt, normDeg } from "./geometry";
 import { FILLS, INKS, FILL_NAMES, INK_NAMES, textSize, fillColor, sectionFill } from "./theme";
@@ -9,6 +10,7 @@ import { exportWorld, ExportFormat } from "./export";
 import { htmlTitle } from "./markdown";
 import * as io from "./io";
 import { Agent, AgentHost } from "./agent";
+import { PageChat } from "./ai-chat";
 import * as DG from "./diagrams";
 import sampleText from "../samples/sample.whiteboard.json?raw";
 
@@ -43,6 +45,8 @@ const marqueeEl = $("#marquee");
 const titleInput = $<HTMLInputElement>("#title");
 let agent: Agent | null = null;
 let editingId: string | null = null;
+/** アーティファクト版でデータベースと同期しているとき */
+let sync: ArtifactSync | null = null;
 
 const R = new Renderer(
   world,
@@ -283,6 +287,7 @@ function markDirty() {
     S.dirty = true;
     updateTitleBar();
   }
+  sync?.schedule();
 }
 
 function undoRedo(from: Snapshot[], to: Snapshot[]) {
@@ -329,21 +334,35 @@ function loadBoard(b: Board, path: string | null) {
 function openText(text: string, path: string | null) {
   try {
     loadBoard(parseBoard(text), path);
+    if (sync) markDirty(); // アーティファクト版: 読み込んだ内容でデータベースを置き換える
     toast(`${S.board.els.size} 個の要素を読み込みました`);
   } catch (e) {
     toast("読み込めませんでした: " + (e as Error).message);
   }
 }
 
+/** 開く・新規の前の確認。アーティファクト版では、ボードを置き換えてよいかを聞く */
+async function confirmReplace(): Promise<boolean> {
+  if (sync) {
+    if (sync.readOnly) {
+      toast("このボードを変更する権限がありません");
+      return false;
+    }
+    return !S.board.els.size || io.askYesNo("今のボードを置き換えますか？\nこのアーティファクトを開いているほかの人にも反映されます。元に戻すには Ctrl+Z を使います。");
+  }
+  return !S.dirty || io.askYesNo("保存していない変更を破棄して開きますか？");
+}
+
 async function cmdOpen() {
-  if (S.dirty && !(await io.askYesNo("保存していない変更を破棄して開きますか？"))) return;
+  if (!(await confirmReplace())) return;
   const r = await io.pickOpen();
   if (r) openText(r.text, r.path);
 }
 
 async function cmdNew() {
-  if (S.dirty && !(await io.askYesNo("保存していない変更を破棄しますか？"))) return;
+  if (!(await confirmReplace())) return;
   loadBoard(emptyBoard(), null);
+  if (sync) markDirty();
 }
 
 function suggestedName() {
@@ -351,9 +370,20 @@ function suggestedName() {
 }
 
 async function cmdSave(as = false) {
+  if (io.isArtifact) {
+    // アーティファクト版は自動で保存される。ここでは JSON を書き出す
+    try {
+      const b = { ...S.board, assets: { ...S.board.assets } };
+      await inlineServedAssets(b);
+      if (await io.download(suggestedName(), serializeBoard(b))) toast("JSON を書き出しました");
+    } catch (e) {
+      toast("書き出せませんでした: " + (e as Error).message);
+    }
+    return;
+  }
   const text = serializeBoard(S.board);
   if (!io.isTauri) {
-    io.download(suggestedName(), text);
+    await io.download(suggestedName(), text);
     S.dirty = false;
     updateTitleBar();
     return;
@@ -375,8 +405,8 @@ async function cmdSave(as = false) {
 }
 
 function updateTitleBar() {
-  $("#dirty").classList.toggle("on", S.dirty);
-  const name = S.path ? S.path.split(/[\\/]/).pop() : "未保存";
+  $("#dirty").classList.toggle("on", S.dirty && !sync);
+  const name = sync ? "アーティファクト" : S.path ? S.path.split(/[\\/]/).pop() : "未保存";
   io.setWindowTitle(`${S.dirty ? "● " : ""}${S.board.title} — ${name}`);
 }
 
@@ -1915,7 +1945,7 @@ viewport.addEventListener("drop", async (e) => {
   if (!f) return;
   if (f.type.startsWith("image/")) return void insertImage(f, toWorld(e.clientX, e.clientY));
   if (f.name.endsWith(".json") || f.type === "application/json") {
-    if (S.dirty && !(await io.askYesNo("保存していない変更を破棄して開きますか？"))) return;
+    if (!(await confirmReplace())) return;
     openText(await f.text(), null);
   }
 });
@@ -2270,7 +2300,10 @@ titleInput.addEventListener("change", () => {
 titleInput.addEventListener("keydown", (e) => { if (e.key === "Enter") titleInput.blur(); });
 $("#empty").addEventListener("dblclick", (e) => e.stopPropagation());
 $("#empty").insertAdjacentHTML("beforeend", `<p><button id="open-sample">サンプルを開く</button></p>`);
-$("#open-sample").addEventListener("click", (e) => { e.stopPropagation(); openText(sampleText, null); });
+$("#open-sample").addEventListener("click", async (e) => {
+  e.stopPropagation();
+  if (await confirmReplace()) openText(sampleText, null);
+});
 $("#empty").addEventListener("pointerdown", (e) => e.stopPropagation());
 document.addEventListener("wb:layout", () => drawOverlay());
 window.addEventListener("resize", () => drawOverlay());
@@ -3035,7 +3068,7 @@ function exportMenu(anchor: HTMLElement) {
 let backupStamp = "";
 
 async function backupTick() {
-  if (!S.dirty) return;
+  if (!S.dirty || io.isArtifact) return;
   const text = serializeBoard(S.board);
   const stamp = String(text.length) + ":" + S.undo.length + ":" + S.board.els.size;
   if (stamp === backupStamp) return;
@@ -3052,6 +3085,7 @@ async function clearBackup() {
 }
 
 async function offerRestore() {
+  if (io.isArtifact) return;
   let raw: string | null = null;
   try { raw = await io.backupRead(); } catch {}
   if (!raw) return;
@@ -3241,13 +3275,7 @@ const host: AgentHost = {
     titleInput.value = S.board.title;
     markDirty();
     renderAll();
-    for (const id of ids) {
-      const d = R.nodes.get(id)?.dom;
-      if (!d) continue;
-      d.classList.remove("agent-flash");
-      void d.offsetWidth;
-      d.classList.add("agent-flash");
-    }
+    flash(ids);
     if (count) toast(`${who} が ${count} 件変更しました（Ctrl+Z で戻せます）`);
   },
   boxOf: (id) => R.boxOf(id),
@@ -3266,10 +3294,11 @@ const host: AgentHost = {
     loadBoard(parseBoard(text), path);
   },
   async readText(path) {
-    if (!io.isTauri) throw new Error("ブラウザ版ではファイルを開けません");
+    if (!io.isTauri) throw new Error(sync ? "アーティファクト版ではファイルを開けません。JSON はユーザーに「開く」で読み込んでもらってください" : "ブラウザ版ではファイルを開けません");
     return io.readText(path);
   },
   async save(path) {
+    if (sync) return "（アーティファクトのデータベースに自動で保存されます）";
     if (!io.isTauri) throw new Error("ブラウザ版では保存できません");
     const p = path ?? S.path;
     if (!p) throw new Error("まだ保存先がありません。path を指定してください");
@@ -3284,6 +3313,7 @@ const host: AgentHost = {
     const b = emptyBoard();
     if (title) b.title = title;
     loadBoard(b, null);
+    if (sync) markDirty();
   },
   insertOrder: (el) => insertOrder(el),
   relayout: () => void DG.relayoutAll(S.board),
@@ -3303,19 +3333,30 @@ try {
 } catch {}
 agent.onActivity = () => {
   drawAgentButton();
-  if (!$("#ai-panel").hidden) drawAgentPanel();
+  if (!$("#ai-panel").hidden) drawAgentLog();
 };
 setInterval(() => {
   drawAgentButton();
   if (agent?.claims.size) drawOverlay();
 }, 5000);
 
+/** 変わった要素を一瞬光らせる */
+function flash(ids: string[]) {
+  for (const id of ids) {
+    const d = R.nodes.get(id)?.dom;
+    if (!d) continue;
+    d.classList.remove("agent-flash");
+    void d.offsetWidth;
+    d.classList.add("agent-flash");
+  }
+}
+
 let agentInfo: { url: string; token: string; exe: string; config: string } | null = null;
 
 function drawAgentButton() {
   const dot = $("#ai-dot");
   const a = agent!;
-  dot.className = !a.enabled ? "off" : Date.now() - a.lastSeen < 15_000 ? "live" : "idle";
+  dot.className = !a.enabled ? "off" : chat?.running || Date.now() - a.lastSeen < 15_000 ? "live" : "idle";
   $("#ai-btn").title = !a.enabled ? "エージェント接続: オフ" : a.lastClient ? `最後の接続: ${a.lastClient}` : "エージェント接続: 待機中";
 }
 
@@ -3366,8 +3407,18 @@ function drawAgentPanel() {
     p.appendChild(row);
   };
 
-  sec("接続のしかた（MCP）");
-  if (!io.isTauri) {
+  if (io.isArtifact) {
+    drawChat(p, sec);
+    sec("チャットの Claude から");
+    const n = document.createElement("p");
+    n.className = "ai-note";
+    n.textContent = "claude.ai のチャットで、このアーティファクトのリンクを付けて頼むと、Claude はアーティファクトのデータベース（db_get / db_list / db_write）でこのボードを直接編集します。開いている画面にはすぐ反映され、Ctrl+Z で戻せます。上の切り替えは、このパネルの Claude だけに効きます。";
+    p.appendChild(n);
+    snippet("頼み方の例", "このアーティファクトのホワイトボードに、〇〇の流れ図を追加して: <アーティファクトのリンク>");
+  } else sec("接続のしかた（MCP）");
+  if (io.isArtifact) {
+    // 外から MCP で接続する方法はない
+  } else if (!io.isTauri) {
     const n = document.createElement("p");
     n.className = "ai-note";
     n.textContent = "ブラウザ版では外部から接続できません。デスクトップアプリ（Tauri）で使えます。";
@@ -3388,28 +3439,117 @@ function drawAgentPanel() {
   }
 
   sec("最近の操作");
-  if (!a.log.length) {
-    const n = document.createElement("p");
-    n.className = "ai-note";
-    n.textContent = "まだありません";
-    p.appendChild(n);
-  }
   const ul = document.createElement("ul");
   ul.className = "ai-log";
+  ul.id = "ai-log";
+  p.appendChild(ul);
+  drawAgentLog();
+}
+
+function drawAgentLog() {
+  const ul = document.getElementById("ai-log");
+  if (!ul) return;
+  ul.replaceChildren();
+  const a = agent!;
+  if (!a.log.length) {
+    const li = document.createElement("li");
+    li.textContent = "まだありません";
+    ul.appendChild(li);
+  }
   for (const e of a.log.slice(0, 20)) {
     const li = document.createElement("li");
     li.className = e.ok ? "" : "ng";
     li.textContent = `${new Date(e.at).toLocaleTimeString()}  ${e.who}  ${e.tool}${e.summary ? "  " + e.summary : ""}`;
     ul.appendChild(li);
   }
-  p.appendChild(ul);
+}
+
+// ---------- アーティファクト版: パネルの中で Claude に頼む ----------
+
+let chat: PageChat | null = null;
+let chatBox: HTMLDivElement | null = null; // 作り直さず使い回す（入力中の文字を消さないため）
+let chatSampleChecked = false;
+
+async function initChat() {
+  if (chatSampleChecked) return;
+  chatSampleChecked = true;
+  const sample = await io.cap<any>("sample");
+  if (!sample) return;
+  chat = new PageChat(agent!, sample, () => { drawChatLog(); drawAgentButton(); });
+  if (!$("#ai-panel").hidden) drawAgentPanel();
+}
+
+function drawChat(p: HTMLElement, sec: (t: string) => void) {
+  sec("このパネルで Claude に頼む");
+  if (!chat || chat.disabled) {
+    const n = document.createElement("p");
+    n.className = "ai-note";
+    n.textContent = !chatSampleChecked ? "準備中…" : chat?.disabled ? "この表示では、ページから Claude を使えません。" : "この表示では、ページから Claude を使えません（claude.ai の中で開いてください）。";
+    p.appendChild(n);
+    return;
+  }
+  if (!chatBox) {
+    chatBox = document.createElement("div");
+    const log = document.createElement("div");
+    log.className = "ai-chat";
+    log.id = "ai-chat-log";
+    const row = document.createElement("div");
+    row.className = "ai-chat-row";
+    const ta = document.createElement("textarea");
+    ta.placeholder = "例: 選んでいるブロックの右に、次の工程を 3 つ矢印でつないで";
+    ta.rows = 2;
+    const go = document.createElement("button");
+    go.className = "primary";
+    go.id = "ai-chat-go";
+    const send = () => {
+      if (chat!.running) return chat!.stop();
+      const t = ta.value.trim();
+      if (!t) return;
+      ta.value = "";
+      void chat!.send(t);
+    };
+    go.onclick = send;
+    ta.addEventListener("keydown", (e) => {
+      e.stopPropagation(); // ボードのショートカットに渡さない
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    });
+    const clr = document.createElement("button");
+    clr.textContent = "消去";
+    clr.title = "会話を消す";
+    clr.onclick = () => chat!.clear();
+    row.append(ta, go, clr);
+    const note = document.createElement("p");
+    note.className = "ai-note";
+    note.textContent = "あなたの Claude の利用枠を使います。最初に許可を求められます。";
+    chatBox.append(log, row, note);
+  }
+  p.appendChild(chatBox);
+  drawChatLog();
+}
+
+function drawChatLog() {
+  const log = document.getElementById("ai-chat-log");
+  const go = document.getElementById("ai-chat-go");
+  if (go) go.textContent = chat?.running ? "停止" : "送信";
+  if (!log || !chat) return;
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  log.replaceChildren(...chat.msgs.map((m) => {
+    const d = document.createElement("div");
+    d.className = `ai-msg ${m.role}`;
+    d.textContent = m.role === "tool" ? "⚙ " + m.text : m.text;
+    return d;
+  }));
+  if (atEnd) log.scrollTop = log.scrollHeight;
 }
 
 $("#ai-btn").addEventListener("click", (e) => {
   e.stopPropagation();
   const p = $("#ai-panel");
   p.hidden = !p.hidden;
-  if (!p.hidden) drawAgentPanel();
+  if (!p.hidden) {
+    drawAgentPanel();
+    if (io.isArtifact) void initChat();
+  }
 });
 document.addEventListener("pointerdown", (e) => {
   const p = $("#ai-panel");
@@ -3444,9 +3584,84 @@ drawAgentButton();
 
 io.onCloseRequested(() => S.dirty);
 
+// ---------------- アーティファクト版（データベースと同期） ----------------
+
+const SYNC_TEXT: Record<SyncStatus, string> = {
+  connecting: "読み込み中…",
+  syncing: "保存中…",
+  synced: "保存済み",
+  offline: "接続できません",
+  readonly: "閲覧のみ",
+  error: "保存できません",
+};
+
+function setSync(st: SyncStatus, detail?: string) {
+  const el = $("#sync");
+  el.hidden = false;
+  el.textContent = SYNC_TEXT[st] + (detail && st === "syncing" ? ` ${detail}` : "");
+  el.title = detail ?? "";
+  el.classList.toggle("bad", st === "offline" || st === "error");
+  if (st === "synced" || st === "readonly") {
+    S.dirty = false;
+    updateTitleBar();
+  }
+  if (st === "error" && detail) toast(detail);
+}
+
+async function startArtifact() {
+  setBlobServed(true);
+  // ファイルの代わりに、アーティファクトのデータベースに自動で保存する
+  const btn = (cmd: string) => document.querySelector<HTMLButtonElement>(`#topbar [data-cmd="${cmd}"]`)!;
+  btn("save").textContent = "JSON";
+  btn("save").title = "JSON ファイルに書き出す（Ctrl+S）";
+  btn("open").title = "JSON を読み込んで、このボードを置き換える (Ctrl+O)";
+  btn("new").title = "ボードを空にする";
+  btn("saveAs").hidden = true;
+  $("#empty p").textContent = "ボードは空です。「開く」で書き出しファイル（.json）を読み込むか、チャットの Claude にこのアーティファクトのボードを編集するよう頼めます。";
+  setSync("connecting");
+
+  const db = await io.cap("db");
+  if (!db) {
+    setSync("error", "データベースを使えないため、このボードは保存されません");
+    return;
+  }
+  const [assets, user] = await Promise.all([io.cap("assets"), io.cap<any>("user")]);
+  let remoteStates = new Map<string, any>();
+  sync = new ArtifactSync(db, assets, {
+    board: () => S.board,
+    busy: () => !!drag || !!editor,
+    loaded(b) {
+      loadBoard(b, null);
+    },
+    beforeRemote() {
+      pushHistory();
+      remoteStates = new Map([...S.board.els].map(([id, e]) => [id, e.state]));
+    },
+    afterRemote(ids, count) {
+      for (const [id, e] of S.board.els) if (e.type === "html" && remoteStates.get(id) !== e.state) R.pushState(id, e.state);
+      for (const id of [...S.sel]) if (!S.board.els.has(id)) S.sel.delete(id);
+      if (!S.board.pages.some((p) => p.id === S.page && !p.gone)) S.page = firstPage();
+      titleInput.value = S.board.title;
+      updateTitleBar();
+      renderAll();
+      flash(ids);
+      if (count) toast(`ボードが ${count} 件更新されました（Ctrl+Z で戻せます）`);
+    },
+    claim: (id, data) => agent?.externalClaim(id, data, "Claude"),
+    status: setSync,
+    insertOrder: (el) => insertOrder(el),
+    toast,
+  });
+  try {
+    if (user && (await user.can?.("data.write")) === false) sync.readOnly = true;
+  } catch {}
+  sync.start();
+}
+
 (async () => {
   renderAll();
   fit();
+  if (io.isArtifact) return void startArtifact();
   offerRestore();
   const p = await io.initialFile();
   if (p) {

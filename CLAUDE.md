@@ -21,6 +21,7 @@ pnpm build               # tsc --noEmit + vite build → dist/
 pnpm app:dev             # Tauri で開発実行
 pnpm app:build           # 配布用ビルド
 PAGES_BASE=/Whiteboards/ pnpm build   # Pages 用（CI が自動で設定）
+pnpm build:artifact      # アーティファクト用 → dist-artifact/（base ./、index.html に #agent-guide を入れる）
 ```
 
 - URL に `?sample` を付けるとサンプルボードを開く。`?debug` を付けると `window.__S`（アプリの状態）と `window.__agent`（エージェント API）が出る。
@@ -44,7 +45,9 @@ src/
   theme.ts         名前付きの色と文字サイズ
   agent.ts         エージェント API（ドキュメントのストア、version、claim、context、MCP ツールの定義と処理）
   agent-guide.ts   guide ツールが返すエージェント向けガイド
-  io.ts            Tauri とブラウザの入出力の切り替え
+  io.ts            Tauri・ブラウザ・アーティファクトの入出力の切り替え（isArtifact、cap()、ページ内ダイアログ、downloads）
+  artifact.ts      アーティファクト版: ボードとアーティファクトのデータベースの双方向同期（ArtifactSync）
+  ai-chat.ts       アーティファクト版: AI パネルのチャット（sample に agent.ts のツールを渡す）
   diagrams/        自動レイアウト図（今はマインドマップ）
     index.ts       登録（KINDS）、ボードから木を組む、署名を比べて変わった図だけ配置し直す（relayoutAll）、
                    ノードの追加・並べ替え・付け替え（dropNode）、取り込み（normalize）、Markdown 化
@@ -83,6 +86,17 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
 - claim: `board/claim-<id>` は Board に入れず、`Agent.claims` に置く（ファイルに保存しない）。`{}` で終わり、3 分動きがなければ消える。
 - 安全: 127.0.0.1 だけで受け、Host / Origin を確認し、Bearer トークンを必須にする。AI パネルで接続のオン・オフと読み取り専用を切り替えられる（localStorage の `wb.agent.enabled` と `wb.agent.readonly`）。
 - ツールを足すときは `TOOLS`（スキーマ）、`Agent.call` の switch、`agent-guide.ts`、README のツール表を揃えて更新する。
+
+## アーティファクト版
+
+- 判定: `window.claude.use` があれば `io.isArtifact`。`main.ts` の `startArtifact()` が `db` / `assets` / `user` を取り、`ArtifactSync` を始める。`db` が null なら保存できないことを知らせて普通に動く。
+- 読む: `board` と `elements` のコレクションを購読。最初の確定スナップショット（fromCache でない）で `parseBoard` → `loadBoard`。以降は変わったドキュメントだけをその場で当てる（iframe を作り直さない）。ドラッグ中・編集中は待つ。当てる前に `pushHistory()` するので Ctrl+Z で戻せる。`board/claim-*` は `agent.externalClaim` へ。
+- 書く: `markDirty()` が `sync.schedule()` を呼ぶ。`boardDocs(board)` と cache（db にあると分かっている中身、キー順に依らない `canon`）の差分だけを set / delete。要素 → pages → meta の順、4 件ずつ。自分の書き込みの戻りは cache と同じなので無視される。
+- 衝突はページ側では後勝ち（SDK に ifVersion がない）。チャットの Claude の `db_write` はサーバ側で ifVersion を確かめる。
+- 画像: `_blob/local-*`（data URI）は書く前に `assets.upload` し、src を `_blob/<id>` に変える。手元にない `_blob/<id>` は `/_blob/<id>` で読む（`model.ts` の `setBlobServed`）。JSON 書き出しでは `inlineServedAssets` で data URI に戻す。
+- アーティファクトでは confirm / window.open / `<a download>` が使えない。`io.askYesNo` はページ内ダイアログ、`openUrl` は a 要素のクリック、保存は `downloads.save`。
+- AI パネルのチャット: `sample(input, {tools})`。tools は `PAGE_TOOLS`（agent.ts の TOOLS の一部）で、execute は `agent.handle("tools/call", …)`。ラウンド数が少ないので、最後の user ターンに get_context と db_list の結果を入れる。ツール結果は 30KB で切る。
+- 確かめ方: artifact-emulator で `--caps db,user,assets,sample,downloads`。2 つのページを開き、片方から `claude.use('db')` で書くともう片方に出ることを確かめた。公開済み: https://claude.ai/artifact/2dQpjmQy4XK1wN5ESFCVeB
 
 ## 自動レイアウト図
 

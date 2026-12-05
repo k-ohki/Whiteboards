@@ -4,6 +4,31 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export const isTauri = typeof (window as any).__TAURI_INTERNALS__ !== "undefined";
+/** claude.ai のアーティファクトとして動いている（window.claude.use がある） */
+export const isArtifact = !isTauri && typeof (window as any).claude?.use === "function";
+
+/** アーティファクトの機能（db, assets, user, sample, downloads）。使えなければ null */
+export async function cap<T = any>(name: string): Promise<T | null> {
+  if (!isArtifact) return null;
+  try {
+    return ((await (window as any).claude.use(name)) as T) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** アーティファクトでファイルを渡す（downloads）。渡せたら true */
+async function artifactSave(filename: string, data: Blob | string): Promise<boolean> {
+  const d = await cap<any>("downloads");
+  if (!d) throw new Error("このページではファイルを保存できません");
+  try {
+    await d.save({ filename, data });
+    return true;
+  } catch (e: any) {
+    if (e?.code === "declined") return false;
+    throw new Error(e?.message ?? e?.code ?? String(e));
+  }
+}
 
 const FILTERS = [{ name: "Claude Whiteboard", extensions: ["json"] }];
 
@@ -41,12 +66,14 @@ export async function writeText(path: string, contents: string): Promise<void> {
   await invoke("write_text", { path, contents });
 }
 
-export function download(name: string, text: string) {
+export async function download(name: string, text: string): Promise<boolean> {
+  if (isArtifact) return artifactSave(name, new Blob([text], { type: "application/json" }));
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  return true;
 }
 
 export async function initialFile(): Promise<string | null> {
@@ -63,6 +90,15 @@ export async function openUrl(url: string) {
   if (isTauri) {
     const { openUrl } = await import("@tauri-apps/plugin-opener");
     await openUrl(url);
+  } else if (isArtifact) {
+    // アーティファクトでは window.open が使えないので、普通のリンクとして開く
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
   } else window.open(url, "_blank", "noopener");
 }
 
@@ -80,6 +116,7 @@ export async function askYesNo(msg: string): Promise<boolean> {
     const { ask } = await import("@tauri-apps/plugin-dialog");
     return ask(msg, { title: "Whiteboard Player", kind: "warning" });
   }
+  if (isArtifact) return dialog(msg);
   return window.confirm(msg);
 }
 
@@ -119,6 +156,10 @@ export async function saveBinary(name: string, ext: string, data: string, base64
     return;
   }
   const blob = base64 ? new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type: mime }) : new Blob([data], { type: mime });
+  if (isArtifact) {
+    await artifactSave(name, blob);
+    return;
+  }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = name;
@@ -165,4 +206,42 @@ export async function setFullscreen(on: boolean) {
     } else if (on && !document.fullscreenElement) await document.documentElement.requestFullscreen();
     else if (!on && document.fullscreenElement) await document.exitFullscreen();
   } catch {}
+}
+
+/** ページの中に出す確認ダイアログ（アーティファクトでは confirm が使えない） */
+export function dialog(msg: string, ok = "OK", cancel = "キャンセル"): Promise<boolean> {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "wb-dialog-back";
+    const box = document.createElement("div");
+    box.className = "wb-dialog";
+    box.setAttribute("role", "dialog");
+    const p = document.createElement("p");
+    p.textContent = msg;
+    const row = document.createElement("div");
+    row.className = "wb-dialog-row";
+    const no = document.createElement("button");
+    no.textContent = cancel;
+    const yes = document.createElement("button");
+    yes.textContent = ok;
+    yes.className = "primary";
+    row.append(no, yes);
+    box.append(p, row);
+    back.appendChild(box);
+    const done = (v: boolean) => {
+      back.remove();
+      document.removeEventListener("keydown", key, true);
+      resolve(v);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); done(false); }
+      else if (e.key === "Enter") { e.stopPropagation(); e.preventDefault(); done(true); }
+    };
+    no.onclick = () => done(false);
+    yes.onclick = () => done(true);
+    back.addEventListener("pointerdown", (e) => { e.stopPropagation(); if (e.target === back) done(false); });
+    document.addEventListener("keydown", key, true);
+    document.body.appendChild(back);
+    yes.focus();
+  });
 }
