@@ -82,6 +82,7 @@ export const GUIDE = String.raw`# Whiteboard Player — エージェント向け
 - link: {type, x, y, href, title, kind}。320 × 56 のカード。kind: slides | motion | doc | design | dashboard | whiteboard。
 - note / sticker は人のもの。作らない（付箋は yellow の rounded shape で作る）。face の sticker は投票なので数えてよい。
 - 共通: groups（グループ id の配列。一緒に動く）、locked（true だと動かせない・変えられない）。
+- rotation: 回転（度、時計回り、中心まわり）。このアプリの拡張で、Claude の Whiteboard では無視される。矢印は回転した要素の外接箱につながる。
 
 ## ページ
 

@@ -4357,6 +4357,7 @@ name = "whiteboard-player"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "tauri",

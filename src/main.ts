@@ -1,16 +1,19 @@
 // Whiteboard Player — Claude Whiteboard の書き出しを再生・編集するアプリ
 
 import { Board, El, emptyBoard, parseBoard, serializeBoard, pageOf, nextId, snapshot, restore, Snapshot, Pt } from "./model";
-import { Renderer } from "./render";
-import { Box, boxUnion, intersects, contains } from "./geometry";
-import { FILLS, INKS, FILL_NAMES, INK_NAMES, textSize } from "./theme";
+import { Renderer, rotationOf } from "./render";
+import { Box, Side, boxUnion, intersects, contains, rotatePt, normDeg } from "./geometry";
+import { FILLS, INKS, FILL_NAMES, INK_NAMES, textSize, fillColor, sectionFill } from "./theme";
+import { Guides, snapMove, snapValue, linesFor, toGrid, GRID } from "./snap";
+import { exportWorld, ExportFormat } from "./export";
+import { htmlTitle } from "./markdown";
 import * as io from "./io";
 import { Agent, AgentHost } from "./agent";
 import sampleText from "../samples/sample.whiteboard.json?raw";
 
 // ---------------- 状態 ----------------
 
-type Tool = "select" | "hand" | "sticky" | "rect" | "ellipse" | "diamond" | "text" | "section" | "arrow" | "pen" | "image";
+type Tool = "select" | "hand" | "sticky" | "rect" | "ellipse" | "diamond" | "text" | "section" | "arrow" | "pen" | "eraser" | "laser" | "image";
 
 const S = {
   board: emptyBoard() as Board,
@@ -26,6 +29,9 @@ const S = {
   clipboard: null as El[] | null,
   penColor: "ink",
   fillColor: "green",
+  hover: null as string | null, // 接続点を出している要素
+  guides: null as Guides | null, // スマートガイドの線
+  styleClip: null as Record<string, any> | null, // 書式のコピー
 };
 
 const $ = <T extends HTMLElement = HTMLElement>(q: string) => document.querySelector<T>(q)!;
@@ -76,14 +82,7 @@ function renderAll() {
   drawPages();
   drawTools();
   $("#empty").hidden = S.board.els.size > 0;
-}
-
-function applyView() {
-  const { x, y, z } = S.view;
-  world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
-  viewport.style.backgroundPosition = `${x}px ${y}px`;
-  viewport.style.backgroundSize = `${24 * z}px ${24 * z}px`;
-  $("#zoom").textContent = `${Math.round(z * 100)}%`;
+  if (!$("#outline").hidden) drawOutline();
 }
 
 function toScreen(b: Box): Box {
@@ -91,60 +90,139 @@ function toScreen(b: Box): Box {
   return { x: b.x * z + x, y: b.y * z + y, w: b.w * z, h: b.h * z };
 }
 
+function ptScreen(p: Pt): Pt {
+  return [p[0] * S.view.z + S.view.x, p[1] * S.view.z + S.view.y];
+}
+
 function toWorld(clientX: number, clientY: number): Pt {
   const r = viewport.getBoundingClientRect();
   return [(clientX - r.left - S.view.x) / S.view.z, (clientY - r.top - S.view.y) / S.view.z];
+}
+
+function rotOf(el: El | undefined): number {
+  return el ? rotationOf(el) : 0;
+}
+
+function addDiv(cls: string, x: number, y: number, extra?: (d: HTMLDivElement) => void): HTMLDivElement {
+  const d = document.createElement("div");
+  d.className = cls;
+  d.style.left = `${x}px`;
+  d.style.top = `${y}px`;
+  extra?.(d);
+  overlay.appendChild(d);
+  return d;
+}
+
+/** 回転を考えた、要素上の点（rx, ry は 0〜1 の位置、off は外向きのずらし量 px） */
+function elPoint(id: string, rx: number, ry: number, offX = 0, offY = 0): Pt {
+  const el = S.board.els.get(id);
+  const b = R.rawBox(id)!;
+  const p: Pt = [b.x + b.w * rx + offX / S.view.z, b.y + b.h * ry + offY / S.view.z];
+  return ptScreen(rotatePt(p, [b.x + b.w / 2, b.y + b.h / 2], rotOf(el)));
+}
+
+const HANDLE_POS: Record<string, [number, number]> = { nw: [0, 0], n: [0.5, 0], ne: [1, 0], e: [1, 0.5], se: [1, 1], s: [0.5, 1], sw: [0, 1], w: [0, 0.5] };
+
+function cursorFor(deg: number): string {
+  const a = ((Math.round(deg / 45) % 4) + 4) % 4;
+  return ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"][a];
 }
 
 function drawOverlay() {
   overlay.replaceChildren();
   drawClaimFrames();
   if (S.play) return;
+  drawGuides();
   const ids = [...S.sel].filter((id) => S.board.els.has(id) && pageOf(S.board.els.get(id)!) === S.page);
+  const boxed = ids.filter((id) => S.board.els.get(id)!.type !== "arrow" && R.rawBox(id));
   for (const id of ids) {
     const el = S.board.els.get(id)!;
     if (el.type === "arrow") {
       const pts = R.arrowPts.get(id);
       if (!pts) continue;
       for (const [i, p] of [[0, pts[0]], [1, pts[pts.length - 1]]] as [number, Pt][]) {
-        const h = document.createElement("div");
-        h.className = "handle end";
-        const s = toScreen({ x: p[0], y: p[1], w: 0, h: 0 });
-        h.style.left = `${s.x}px`;
-        h.style.top = `${s.y}px`;
-        h.dataset.end = i === 0 ? "from" : "to";
-        h.dataset.id = id;
-        overlay.appendChild(h);
+        const s = ptScreen(p);
+        addDiv("handle end", s[0], s[1], (h) => { h.dataset.end = i === 0 ? "from" : "to"; h.dataset.id = id; });
       }
       continue;
     }
-    const b = R.boxOf(id);
+    const b = R.rawBox(id);
     if (!b) continue;
     const s = toScreen(b);
-    const r = document.createElement("div");
-    r.className = "sel-rect" + (el.locked ? " locked" : "");
-    Object.assign(r.style, { left: `${s.x}px`, top: `${s.y}px`, width: `${s.w}px`, height: `${s.h}px` });
-    overlay.appendChild(r);
+    addDiv("sel-rect" + (el.locked ? " locked" : "") + (boxed.length > 1 ? " thin" : ""), s.x, s.y, (r) => {
+      r.style.width = `${s.w}px`;
+      r.style.height = `${s.h}px`;
+      const rot = rotOf(el);
+      if (rot) r.style.transform = `rotate(${rot}deg)`;
+    });
   }
-  // リサイズの持ち手（1 つだけ選んでいるとき）
-  if (ids.length === 1) {
-    const el = S.board.els.get(ids[0])!;
-    const handles = resizeHandlesFor(el);
-    const b = R.boxOf(el.id);
-    if (b && handles.length && !el.locked) {
-      const s = toScreen(b);
-      for (const hd of handles) {
-        const h = document.createElement("div");
-        h.className = `handle rs rs-${hd}`;
-        h.dataset.handle = hd;
-        h.dataset.id = el.id;
-        const hx = hd.includes("w") ? s.x : hd.includes("e") ? s.x + s.w : s.x + s.w / 2;
-        const hy = hd.includes("n") ? s.y : hd.includes("s") ? s.y + s.h : s.y + s.h / 2;
-        h.style.left = `${hx}px`;
-        h.style.top = `${hy}px`;
-        overlay.appendChild(h);
+  if (drag && drag.kind !== "marquee") return; // 操作中は持ち手を出さない
+  if (boxed.length === 1 && ids.length === 1) {
+    const el = S.board.els.get(boxed[0])!;
+    if (!el.locked) {
+      const rot = rotOf(el);
+      for (const hd of resizeHandlesFor(el)) {
+        const [rx, ry] = HANDLE_POS[hd];
+        const [x, y] = elPoint(el.id, rx, ry);
+        addDiv(`handle rs`, x, y, (h) => {
+          h.dataset.handle = hd;
+          h.dataset.id = el.id;
+          h.style.cursor = cursorFor(Math.atan2(ry - 0.5, rx - 0.5) * 180 / Math.PI + rot);
+          if (rot) h.style.transform = `rotate(${rot}deg)`;
+        });
+      }
+      if (el.type !== "sticker") {
+        const [x, y] = elPoint(el.id, 1, 0, 18, -18);
+        addDiv("handle rot", x, y, (h) => { h.dataset.rot = el.id; h.title = "回転（Shift で 15° ずつ）"; });
+      }
+      if (el.type === "shape" || el.type === "note") {
+        for (const [side, rx, ry, ox, oy] of [["top", 0.5, 0, 0, -30], ["right", 1, 0.5, 30, 0], ["bottom", 0.5, 1, 0, 30], ["left", 0, 0.5, -30, 0]] as [string, number, number, number, number][]) {
+          const [x, y] = elPoint(el.id, rx, ry, ox, oy);
+          addDiv("plus", x, y, (h) => { h.dataset.plus = side; h.dataset.id = el.id; h.textContent = "+"; h.title = "隣に追加（Ctrl+矢印キー）"; });
+        }
       }
     }
+  } else if (boxed.length > 1 || (ids.length > 1 && boxed.length >= 1)) {
+    const u = boxUnion(boxed.map((id) => R.boxOf(id)!).filter(Boolean));
+    if (u) {
+      const s = toScreen(u);
+      addDiv("group-rect", s.x, s.y, (r) => { r.style.width = `${s.w}px`; r.style.height = `${s.h}px`; });
+      for (const [hd, [rx, ry]] of Object.entries(HANDLE_POS)) {
+        addDiv("handle rs", s.x + s.w * rx, s.y + s.h * ry, (h) => { h.dataset.handle = hd; h.dataset.group = "1"; h.style.cursor = cursorFor(Math.atan2(ry - 0.5, rx - 0.5) * 180 / Math.PI); });
+      }
+      addDiv("handle rot", s.x + s.w + 18, s.y - 18, (h) => { h.dataset.rot = "group"; h.title = "回転（Shift で 15° ずつ）"; });
+    }
+  }
+  // カーソルが乗っている要素の接続点
+  const hv = S.hover && S.board.els.get(S.hover);
+  if (hv && S.tool === "select" && !drag && R.rawBox(hv.id) && CONNECTABLE.has(hv.type) && !hv.locked && !(S.sel.size === 1 && S.sel.has(hv.id))) {
+    for (const [side, rx, ry] of [["top", 0.5, 0], ["right", 1, 0.5], ["bottom", 0.5, 1], ["left", 0, 0.5]] as [string, number, number][]) {
+      const [x, y] = elPoint(hv.id, rx, ry);
+      addDiv("conn", x, y, (h) => { h.dataset.conn = side; h.dataset.id = hv.id; h.title = "ドラッグで矢印"; });
+    }
+  }
+}
+
+const CONNECTABLE = new Set(["shape", "note", "image", "html", "table", "link", "text"]);
+
+function drawGuides() {
+  const g = S.guides;
+  if (!g) return;
+  for (const v of g.v) {
+    const a = ptScreen([v.x, v.y1]), b = ptScreen([v.x, v.y2]);
+    addDiv("guide v", a[0], a[1], (d) => { d.style.height = `${b[1] - a[1]}px`; });
+  }
+  for (const h of g.h) {
+    const a = ptScreen([h.x1, h.y]), b = ptScreen([h.x2, h.y]);
+    addDiv("guide h", a[0], a[1], (d) => { d.style.width = `${b[0] - a[0]}px`; });
+  }
+  for (const gp of g.gaps) {
+    const a = ptScreen([gp.x1, gp.y1]), b = ptScreen([gp.x2, gp.y2]);
+    const horiz = Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]);
+    addDiv(`guide gap ${horiz ? "gh" : "gv"}`, Math.min(a[0], b[0]), Math.min(a[1], b[1]), (d) => {
+      if (horiz) d.style.width = `${Math.abs(b[0] - a[0])}px`;
+      else d.style.height = `${Math.abs(b[1] - a[1])}px`;
+    });
   }
 }
 
@@ -234,12 +312,16 @@ function loadBoard(b: Board, path: string | null) {
   S.undo = [];
   S.redo = [];
   S.dirty = false;
+  S.hover = null;
   titleInput.value = b.title;
   updateTitleBar();
+  addRecent(path);
   renderAll();
-  fit();
-  // スケッチの高さ確定後にもう一度合わせる
-  setTimeout(() => { renderAll(); fit(); }, 400);
+  if (!restoreView()) {
+    fit();
+    // スケッチの高さ確定後にもう一度合わせる
+    setTimeout(() => { renderAll(); fit(); }, 400);
+  } else setTimeout(() => renderAll(), 400);
 }
 
 function openText(text: string, path: string | null) {
@@ -282,6 +364,8 @@ async function cmdSave(as = false) {
     S.path = p;
     S.dirty = false;
     updateTitleBar();
+    addRecent(p);
+    clearBackup();
     toast("保存しました");
   } catch (e) {
     toast("保存できませんでした: " + String(e));
@@ -296,6 +380,22 @@ function updateTitleBar() {
 
 // ---------------- 表示 ----------------
 
+const ZMIN = 0.05, ZMAX = 8;
+let viewAnim = 0;
+let viewSaveTimer = 0;
+let minimapQueued = false;
+
+function applyView() {
+  const { x, y, z } = S.view;
+  world.style.transform = `translate(${x}px, ${y}px) scale(${z})`;
+  viewport.style.backgroundPosition = `${x}px ${y}px`;
+  viewport.style.backgroundSize = `${GRID * z}px ${GRID * z}px`;
+  $("#zoom-pct").textContent = `${Math.round(z * 100)}%`;
+  queueMinimap();
+  clearTimeout(viewSaveTimer);
+  viewSaveTimer = window.setTimeout(saveView, 400);
+}
+
 function pageBoxes(): Box[] {
   const out: Box[] = [];
   for (const el of R.visible()) {
@@ -305,37 +405,205 @@ function pageBoxes(): Box[] {
   return out;
 }
 
-function fit() {
-  const u = boxUnion(pageBoxes());
+/** 箱が画面に収まる表示（最大 maxZ） */
+function viewFor(u: Box | null, pad = 60, maxZ = 1.5) {
   const r = viewport.getBoundingClientRect();
-  if (!u || r.width === 0) {
-    S.view = { x: r.width / 2, y: r.height / 3, z: 1 };
-  } else {
-    const pad = 60;
-    const z = Math.min(1.5, Math.max(0.05, Math.min((r.width - pad * 2) / Math.max(u.w, 1), (r.height - pad * 2) / Math.max(u.h, 1))));
-    S.view = { z, x: (r.width - u.w * z) / 2 - u.x * z, y: (r.height - u.h * z) / 2 - u.y * z };
-  }
-  applyView();
-  drawOverlay();
+  if (!u || r.width === 0) return { x: r.width / 2, y: r.height / 3, z: 1 };
+  const z = Math.min(maxZ, Math.max(ZMIN, Math.min((r.width - pad * 2) / Math.max(u.w, 1), (r.height - pad * 2) / Math.max(u.h, 1))));
+  return { z, x: (r.width - u.w * z) / 2 - u.x * z, y: (r.height - u.h * z) / 2 - u.y * z };
 }
 
-function centerOn(b: Box) {
+/** 表示をなめらかに動かす（ms = 0 ですぐ） */
+function animateView(to: { x: number; y: number; z: number }, ms = 240) {
+  cancelAnimationFrame(viewAnim);
+  hideEditor(true);
+  if (ms <= 0 || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    S.view = { ...to };
+    applyView();
+    drawOverlay();
+    return;
+  }
+  const from = { ...S.view };
+  const t0 = performance.now();
+  // 倍率は対数で補間し、画面中央が自然に動くようにする
+  const step = (t: number) => {
+    const k = Math.min(1, (t - t0) / ms);
+    const e = 1 - Math.pow(1 - k, 3);
+    const z = Math.exp(Math.log(from.z) + (Math.log(to.z) - Math.log(from.z)) * e);
+    S.view = { z, x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e };
+    applyView();
+    drawOverlay();
+    if (k < 1) viewAnim = requestAnimationFrame(step);
+  };
+  viewAnim = requestAnimationFrame(step);
+}
+
+function fit(animate = false) {
+  animateView(viewFor(boxUnion(pageBoxes())), animate ? 240 : 0);
+}
+
+function fitSelection() {
+  const u = boxUnion([...S.sel].map((id) => R.boxOf(id)).filter((b): b is Box => !!b));
+  if (u) animateView(viewFor(u, 80, 2));
+  else fit(true);
+}
+
+function centerOn(b: Box, animate = true) {
   const r = viewport.getBoundingClientRect();
-  S.view.x = r.width / 2 - (b.x + b.w / 2) * S.view.z;
-  S.view.y = r.height / 2 - (b.y + b.h / 2) * S.view.z;
-  applyView();
-  drawOverlay();
+  animateView({ z: S.view.z, x: r.width / 2 - (b.x + b.w / 2) * S.view.z, y: r.height / 2 - (b.y + b.h / 2) * S.view.z }, animate ? 240 : 0);
+}
+
+/** 画面上の (cx, cy) を中心に倍率を変える */
+function zoomTo(z: number, cx?: number, cy?: number, animate = false) {
+  const r = viewport.getBoundingClientRect();
+  cx ??= r.width / 2;
+  cy ??= r.height / 2;
+  const nz = Math.min(ZMAX, Math.max(ZMIN, z));
+  const k = nz / S.view.z;
+  const to = { z: nz, x: cx - (cx - S.view.x) * k, y: cy - (cy - S.view.y) * k };
+  if (animate) animateView(to, 180);
+  else {
+    cancelAnimationFrame(viewAnim);
+    S.view = to;
+    applyView();
+    drawOverlay();
+    hideEditor(true);
+  }
 }
 
 function zoomAt(factor: number, cx: number, cy: number) {
-  const z = Math.min(8, Math.max(0.05, S.view.z * factor));
-  const k = z / S.view.z;
-  S.view.x = cx - (cx - S.view.x) * k;
-  S.view.y = cy - (cy - S.view.y) * k;
-  S.view.z = z;
+  zoomTo(S.view.z * factor, cx, cy);
+}
+
+const ZOOM_STEPS = [0.05, 0.1, 0.25, 0.33, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4, 6, 8];
+function zoomStep(dir: 1 | -1) {
+  const z = S.view.z;
+  const next = dir > 0 ? ZOOM_STEPS.find((s) => s > z * 1.01) ?? ZMAX : [...ZOOM_STEPS].reverse().find((s) => s < z / 1.01) ?? ZMIN;
+  zoomTo(next, undefined, undefined, true);
+}
+
+// 表示位置の記憶（ファイル×ページごと、端末に保存）
+function viewKey(page = S.page) {
+  return `${S.path ?? "untitled:" + S.board.title}::${page}`;
+}
+function saveView() {
+  try {
+    const all = JSON.parse(localStorage.getItem("wb.views") ?? "{}");
+    all[viewKey()] = { ...S.view, at: Date.now() };
+    const keys = Object.keys(all);
+    if (keys.length > 300) keys.sort((a, b) => all[a].at - all[b].at).slice(0, keys.length - 300).forEach((k) => delete all[k]);
+    localStorage.setItem("wb.views", JSON.stringify(all));
+  } catch {}
+}
+function restoreView(): boolean {
+  try {
+    const v = JSON.parse(localStorage.getItem("wb.views") ?? "{}")[viewKey()];
+    if (v && [v.x, v.y, v.z].every(Number.isFinite)) {
+      S.view = { x: v.x, y: v.y, z: v.z };
+      applyView();
+      drawOverlay();
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+/** ページを切り替える（前回の表示位置に戻す） */
+function gotoPage(id: string) {
+  if (S.page === id) return;
+  saveView();
+  S.page = id;
+  S.sel.clear();
+  S.hover = null;
+  R.live.clear();
+  renderAll();
+  if (!restoreView()) fit();
+}
+
+// ---------- ズームの操作部とミニマップ ----------
+
+const settings = {
+  grid: true,
+  snapGrid: false,
+  guides: true,
+  minimap: true,
+};
+try { Object.assign(settings, JSON.parse(localStorage.getItem("wb.settings") ?? "{}")); } catch {}
+function saveSettings() {
+  try { localStorage.setItem("wb.settings", JSON.stringify(settings)); } catch {}
+  viewport.classList.toggle("nogrid", !settings.grid);
+  $("#minimap").hidden = !settings.minimap;
+  $("#zoom-map").classList.toggle("on", settings.minimap);
+  queueMinimap();
+}
+
+function zoomMenu(anchor: HTMLElement) {
+  const chk = (on: boolean) => (on ? "✓ " : "　");
+  openMenu(anchor, [
+    { label: "全体を表示", key: "Shift+1", run: () => fit(true) },
+    { label: "選択範囲に合わせる", key: "Shift+2", run: fitSelection, disabled: !S.sel.size },
+    "sep",
+    { label: "50%", run: () => zoomTo(0.5, undefined, undefined, true) },
+    { label: "100%", key: "Shift+0", run: () => zoomTo(1, undefined, undefined, true) },
+    { label: "200%", run: () => zoomTo(2, undefined, undefined, true) },
+    "sep",
+    { label: chk(settings.grid) + "グリッドを表示", run: () => { settings.grid = !settings.grid; saveSettings(); } },
+    { label: chk(settings.snapGrid) + "グリッドに吸着", run: () => { settings.snapGrid = !settings.snapGrid; saveSettings(); } },
+    { label: chk(settings.guides) + "スマートガイド", run: () => { settings.guides = !settings.guides; saveSettings(); } },
+    { label: chk(settings.minimap) + "ミニマップ", run: () => { settings.minimap = !settings.minimap; saveSettings(); } },
+  ], "up");
+}
+
+function queueMinimap() {
+  if (minimapQueued || !settings.minimap) return;
+  minimapQueued = true;
+  requestAnimationFrame(() => {
+    minimapQueued = false;
+    drawMinimap();
+  });
+}
+
+let mmMap: { ox: number; oy: number; k: number } | null = null;
+
+function drawMinimap() {
+  const cv = $<HTMLCanvasElement>("#minimap");
+  if (cv.hidden) return;
+  const dpr = devicePixelRatio || 1;
+  const W = 200, H = 130;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  const g = cv.getContext("2d")!;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const r = viewport.getBoundingClientRect();
+  const vw: Box = { x: -S.view.x / S.view.z, y: -S.view.y / S.view.z, w: r.width / S.view.z, h: r.height / S.view.z };
+  const u = boxUnion([...pageBoxes(), vw])!;
+  const pad = 8;
+  const k = Math.min((W - pad * 2) / u.w, (H - pad * 2) / u.h);
+  const ox = pad + (W - pad * 2 - u.w * k) / 2 - u.x * k, oy = pad + (H - pad * 2 - u.h * k) / 2 - u.y * k;
+  mmMap = { ox, oy, k };
+  for (const el of R.visible()) {
+    if (el.type === "arrow") continue;
+    const b = R.boxOf(el.id);
+    if (!b) continue;
+    g.fillStyle = el.type === "container" ? sectionFill(el.color) : el.type === "shape" || el.type === "note" ? (el.hollow ? "#d6d3c8" : fillColor(el.color, el.type === "note" ? "yellow" : "green")) : el.type === "text" ? "#b9b6ab" : "#e2dfd6";
+    g.fillRect(ox + b.x * k, oy + b.y * k, Math.max(1.5, b.w * k), Math.max(1.5, b.h * k));
+  }
+  g.strokeStyle = "#d97757";
+  g.lineWidth = 1.5;
+  g.strokeRect(ox + vw.x * k, oy + vw.y * k, vw.w * k, vw.h * k);
+}
+
+function minimapJump(e: PointerEvent) {
+  if (!mmMap) return;
+  const cv = $<HTMLCanvasElement>("#minimap");
+  const rr = cv.getBoundingClientRect();
+  const wx = (e.clientX - rr.left - mmMap.ox) / mmMap.k, wy = (e.clientY - rr.top - mmMap.oy) / mmMap.k;
+  const r = viewport.getBoundingClientRect();
+  cancelAnimationFrame(viewAnim);
+  S.view.x = r.width / 2 - wx * S.view.z;
+  S.view.y = r.height / 2 - wy * S.view.z;
   applyView();
   drawOverlay();
-  hideEditor(true);
 }
 
 // ---------------- 選択 ----------------
@@ -581,6 +849,21 @@ function showEditor(rect: Box, value: string, opts: { fontSize: number; align?: 
   ta.addEventListener("input", grow);
   ta.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    // Ctrl+B / Ctrl+I: 選択範囲を太字・斜体の記法で囲む
+    if ((e.ctrlKey || e.metaKey) && (e.code === "KeyB" || e.code === "KeyI")) {
+      e.preventDefault();
+      const mark = e.code === "KeyB" ? "**" : "*";
+      const a = ta.selectionStart, b = ta.selectionEnd, v = ta.value;
+      const sel = v.slice(a, b);
+      if (sel.startsWith(mark) && sel.endsWith(mark) && sel.length >= mark.length * 2) {
+        ta.setRangeText(sel.slice(mark.length, -mark.length), a, b, "select");
+      } else {
+        ta.setRangeText(mark + sel + mark, a, b, sel ? "select" : "end");
+        if (!sel) ta.setSelectionRange(a + mark.length, a + mark.length);
+      }
+      ta.dispatchEvent(new Event("input"));
+      return;
+    }
     if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey)) || (e.key === "Enter" && !opts.multiline && !e.shiftKey)) {
       e.preventDefault();
       hideEditor(true);
@@ -657,18 +940,27 @@ function editElement(id: string, at?: { clientX: number; clientY: number; target
 
 // ---------------- ポインタ操作 ----------------
 
+type ItemOrig = { x?: number; y?: number; w?: number; h?: number; wrap?: number; rotation: number; points?: number[]; from?: any; to?: any; raw: Box | null };
+
 type Drag =
   | { kind: "pan"; sx: number; sy: number; vx: number; vy: number }
-  | { kind: "move"; start: Pt; orig: Map<string, any>; pushed: boolean }
+  | { kind: "move"; start: Pt; orig: Map<string, ItemOrig>; pushed: boolean; mbox: Box | null; others: Box[]; dup: boolean }
   | { kind: "marquee"; start: Pt; add: boolean; base: Set<string> }
-  | { kind: "resize"; id: string; handle: string; start: Pt; orig: El; box: Box; pushed: boolean }
+  | { kind: "resize"; id: string; handle: string; orig: El; raw: Box; pushed: boolean; others: Box[] }
+  | { kind: "gresize"; handle: string; box: Box; orig: Map<string, ItemOrig>; pushed: boolean }
+  | { kind: "rotate"; single: string | null; c: Pt; a0: number; orig: Map<string, ItemOrig>; pushed: boolean }
   | { kind: "end"; id: string; end: "from" | "to"; pushed: boolean }
   | { kind: "create"; tool: Tool; start: Pt; id: string | null }
   | { kind: "pen"; id: string; origin: Pt }
-  | { kind: "arrow"; from: string | Pt; id: string | null; start: Pt };
+  | { kind: "arrow"; from: string | Pt; fromSide?: string; id: string | null; start: Pt }
+  | { kind: "erase"; pushed: boolean }
+  | { kind: "minimap" };
 
 let drag: Drag | null = null;
 let spaceDown = false;
+const touches = new Map<number, Pt>();
+let pinch: { d0: number; mid0: Pt; view0: { x: number; y: number; z: number } } | null = null;
+let gesture: { z0: number } | null = null;
 
 function hitElement(t: EventTarget | null): El | null {
   const d = (t as HTMLElement | null)?.closest?.(".el") as HTMLElement | null;
@@ -687,15 +979,62 @@ function elementAt(clientX: number, clientY: number, exclude?: string): El | nul
   return null;
 }
 
+function origOf(id: string): ItemOrig {
+  const m = S.board.els.get(id)!;
+  return {
+    x: m.x, y: m.y, w: m.w, h: m.h, wrap: m.wrap, rotation: rotOf(m),
+    points: Array.isArray(m.points) ? [...m.points] : undefined,
+    from: structuredClone(m.from), to: structuredClone(m.to), raw: R.rawBox(id),
+  };
+}
+
+/** 吸着の相手になる箱（動かしているもの以外、画面の近く） */
+function snapCandidates(exclude: Set<string>): Box[] {
+  const r = viewport.getBoundingClientRect();
+  const vw: Box = { x: -S.view.x / S.view.z - r.width / S.view.z, y: -S.view.y / S.view.z - r.height / S.view.z, w: (r.width * 3) / S.view.z, h: (r.height * 3) / S.view.z };
+  const out: Box[] = [];
+  for (const el of R.visible()) {
+    if (exclude.has(el.id) || el.type === "arrow" || el.type === "stroke" || el.type === "sticker") continue;
+    const b = R.boxOf(el.id);
+    if (b && intersects(b, vw)) out.push(b);
+  }
+  return out;
+}
+
+function capture(e: PointerEvent) {
+  try { viewport.setPointerCapture(e.pointerId); } catch {}
+}
+
+function startPinch() {
+  const [a, b] = [...touches.values()];
+  pinch = { d0: Math.hypot(a[0] - b[0], a[1] - b[1]), mid0: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], view0: { ...S.view } };
+  drag = null;
+  S.guides = null;
+  marqueeEl.hidden = true;
+}
+
 viewport.addEventListener("pointerdown", (e) => {
   if (editor && e.target === editor) return;
+  if ((e.target as HTMLElement).closest?.("#hud")) return;
   hideEditor(true);
+  closeMenu();
   viewport.focus();
+  cancelAnimationFrame(viewAnim);
+  if (e.pointerType === "touch") {
+    touches.set(e.pointerId, [e.clientX, e.clientY]);
+    if (touches.size === 2) return startPinch();
+    if (touches.size > 2) return;
+  }
   const [wx, wy] = toWorld(e.clientX, e.clientY);
 
-  if (e.button === 1 || spaceDown || S.tool === "hand" || (S.play && !hitElement(e.target))) {
+  if (S.tool === "laser" || P.laser) {
+    laserAdd(e.clientX, e.clientY);
+    if (e.button === 0) return;
+  }
+
+  if (e.button === 1 || spaceDown || S.tool === "hand" || (S.play && !hitElement(e.target) && !P.laser)) {
     drag = { kind: "pan", sx: e.clientX, sy: e.clientY, vx: S.view.x, vy: S.view.y };
-    viewport.setPointerCapture(e.pointerId);
+    capture(e);
     viewport.classList.add("panning");
     return;
   }
@@ -718,16 +1057,44 @@ viewport.addEventListener("pointerdown", (e) => {
     }
   }
 
-  const handle = (e.target as HTMLElement).closest?.(".handle") as HTMLElement | null;
+  const t = e.target as HTMLElement;
+  const plus = t.closest?.(".plus") as HTMLElement | null;
+  if (plus) return quickAdd(plus.dataset.id!, plus.dataset.plus as Side);
+  const conn = t.closest?.(".conn") as HTMLElement | null;
+  if (conn) {
+    drag = { kind: "arrow", from: conn.dataset.id!, fromSide: conn.dataset.conn, id: null, start: [wx, wy] };
+    capture(e);
+    return;
+  }
+  const handle = t.closest?.(".handle") as HTMLElement | null;
   if (handle) {
-    const id = handle.dataset.id!;
+    capture(e);
     if (handle.dataset.end) {
-      drag = { kind: "end", id, end: handle.dataset.end as "from" | "to", pushed: false };
+      drag = { kind: "end", id: handle.dataset.id!, end: handle.dataset.end as "from" | "to", pushed: false };
+    } else if (handle.dataset.rot) {
+      const single = handle.dataset.rot === "group" ? null : handle.dataset.rot;
+      const ids = single ? [single] : [...movingSet()];
+      const orig = new Map(ids.filter((id) => S.board.els.has(id)).map((id) => [id, origOf(id)] as const));
+      const u = single ? R.rawBox(single)! : boxUnion([...orig.keys()].map((id) => R.boxOf(id)).filter((b): b is Box => !!b))!;
+      const c: Pt = [u.x + u.w / 2, u.y + u.h / 2];
+      drag = { kind: "rotate", single, c, a0: Math.atan2(wy - c[1], wx - c[0]), orig, pushed: false };
+    } else if (handle.dataset.group) {
+      const ids = [...movingSet()];
+      const orig = new Map(ids.map((id) => [id, origOf(id)] as const));
+      const box = boxUnion(ids.map((id) => R.boxOf(id)).filter((b): b is Box => !!b))!;
+      drag = { kind: "gresize", handle: handle.dataset.handle!, box, orig, pushed: false };
     } else {
-      const el = S.board.els.get(id)!;
-      drag = { kind: "resize", id, handle: handle.dataset.handle!, start: [wx, wy], orig: structuredClone(el), box: R.boxOf(id)!, pushed: false };
+      const id = handle.dataset.id!;
+      drag = { kind: "resize", id, handle: handle.dataset.handle!, orig: structuredClone(S.board.els.get(id)!), raw: R.rawBox(id)!, pushed: false, others: snapCandidates(new Set([id])) };
     }
-    viewport.setPointerCapture(e.pointerId);
+    drawOverlay();
+    return;
+  }
+
+  if (S.tool === "eraser") {
+    drag = { kind: "erase", pushed: false };
+    capture(e);
+    eraseAt(e.clientX, e.clientY);
     return;
   }
 
@@ -736,7 +1103,7 @@ viewport.addEventListener("pointerdown", (e) => {
     pushHistory();
     addElements([{ id, type: "stroke", x: Math.round(wx), y: Math.round(wy), points: [0, 0], color: S.penColor, width: 4 }]);
     drag = { kind: "pen", id, origin: [Math.round(wx), Math.round(wy)] };
-    viewport.setPointerCapture(e.pointerId);
+    capture(e);
     markDirty();
     renderAll();
     return;
@@ -745,13 +1112,13 @@ viewport.addEventListener("pointerdown", (e) => {
   if (S.tool === "arrow") {
     const el = elementAt(e.clientX, e.clientY);
     drag = { kind: "arrow", from: el ? el.id : [Math.round(wx), Math.round(wy)], id: null, start: [wx, wy] };
-    viewport.setPointerCapture(e.pointerId);
+    capture(e);
     return;
   }
 
   if (S.tool !== "select") {
     drag = { kind: "create", tool: S.tool, start: [wx, wy], id: null };
-    viewport.setPointerCapture(e.pointerId);
+    capture(e);
     return;
   }
 
@@ -769,24 +1136,52 @@ viewport.addEventListener("pointerdown", (e) => {
       drawOverlay();
       drawProps();
     } else if (!S.sel.has(el.id)) select(mates);
-    const orig = new Map<string, any>();
-    for (const id of movingSet()) {
-      const m = S.board.els.get(id)!;
-      orig.set(id, { x: m.x, y: m.y, from: structuredClone(m.from), to: structuredClone(m.to) });
-    }
-    drag = { kind: "move", start: [wx, wy], orig, pushed: false };
-    viewport.setPointerCapture(e.pointerId);
+    const ids = movingSet();
+    const orig = new Map([...ids].map((id) => [id, origOf(id)] as const));
+    const mbox = boxUnion([...ids].map((id) => R.boxOf(id)).filter((b): b is Box => !!b));
+    drag = { kind: "move", start: [wx, wy], orig, pushed: false, mbox, others: snapCandidates(ids), dup: false };
+    capture(e);
     return;
   }
 
   drag = { kind: "marquee", start: [e.clientX, e.clientY], add: e.shiftKey, base: new Set(e.shiftKey ? S.sel : []) };
   if (!e.shiftKey) select([]);
-  viewport.setPointerCapture(e.pointerId);
+  capture(e);
 });
 
 viewport.addEventListener("pointermove", (e) => {
-  if (!drag) return;
+  if (e.pointerType === "touch" && touches.has(e.pointerId)) {
+    touches.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pinch && touches.size === 2) {
+      const [a, b] = [...touches.values()];
+      const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      const mid: Pt = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      const r = viewport.getBoundingClientRect();
+      const z = Math.min(ZMAX, Math.max(ZMIN, (pinch.view0.z * d) / Math.max(pinch.d0, 1)));
+      const wx = (pinch.mid0[0] - r.left - pinch.view0.x) / pinch.view0.z, wy = (pinch.mid0[1] - r.top - pinch.view0.y) / pinch.view0.z;
+      S.view = { z, x: mid[0] - r.left - wx * z, y: mid[1] - r.top - wy * z };
+      applyView();
+      drawOverlay();
+      return;
+    }
+  }
+  if (S.tool === "laser" || P.laser) laserAdd(e.clientX, e.clientY);
+  if (!drag) {
+    // カーソルが乗っている要素（接続点の表示用）
+    if (S.tool === "select" && !S.play && e.pointerType !== "touch") {
+      const t = e.target as HTMLElement;
+      if (t.closest?.(".conn, .plus, .handle")) return;
+      const el = hitElement(t);
+      const id = el && CONNECTABLE.has(el.type) ? el.id : null;
+      if (id !== S.hover) {
+        S.hover = id;
+        drawOverlay();
+      }
+    }
+    return;
+  }
   const [wx, wy] = toWorld(e.clientX, e.clientY);
+  const noSnap = e.ctrlKey || e.metaKey;
   switch (drag.kind) {
     case "pan":
       S.view.x = drag.vx + e.clientX - drag.sx;
@@ -795,12 +1190,35 @@ viewport.addEventListener("pointermove", (e) => {
       drawOverlay();
       break;
     case "move": {
-      const dx = Math.round(wx - drag.start[0]), dy = Math.round(wy - drag.start[1]);
+      let dx = wx - drag.start[0], dy = wy - drag.start[1];
       if (!drag.pushed) {
-        if (Math.hypot(dx, dy) < 3) return;
+        if (Math.hypot(dx, dy) * S.view.z < 3) return;
         pushHistory();
         drag.pushed = true;
+        if (e.altKey) {
+          // Alt+ドラッグで複製して、複製のほうを動かす
+          const map = duplicateIds([...drag.orig.keys()]);
+          drag.orig = new Map([...drag.orig].map(([id, o]) => [map.get(id)!, o] as const).filter(([id]) => !!id));
+          S.sel = new Set([...S.sel].map((id) => map.get(id)).filter((x): x is string => !!x));
+          drag.dup = true;
+          R.render();
+        }
       }
+      S.guides = null;
+      if (drag.mbox && !noSnap) {
+        const mb = drag.mbox;
+        if (settings.snapGrid) {
+          dx = toGrid(mb.x + dx) - mb.x;
+          dy = toGrid(mb.y + dy) - mb.y;
+        } else if (settings.guides) {
+          const r = snapMove({ x: mb.x + dx, y: mb.y + dy, w: mb.w, h: mb.h }, drag.others, 6 / S.view.z);
+          dx += r.dx;
+          dy += r.dy;
+          S.guides = r.guides;
+        }
+      }
+      dx = Math.round(dx);
+      dy = Math.round(dy);
       for (const [id, o] of drag.orig) {
         const el = S.board.els.get(id);
         if (!el) continue;
@@ -835,8 +1253,31 @@ viewport.addEventListener("pointermove", (e) => {
       break;
     }
     case "resize":
-      doResize(drag, wx, wy, e.shiftKey);
+      doResize(drag, wx, wy, e.shiftKey, noSnap);
       break;
+    case "gresize":
+      doGroupResize(drag, wx, wy, e.shiftKey);
+      break;
+    case "rotate": {
+      if (!drag.pushed) {
+        pushHistory();
+        drag.pushed = true;
+      }
+      let delta = ((Math.atan2(wy - drag.c[1], wx - drag.c[0]) - drag.a0) * 180) / Math.PI;
+      if (drag.single) {
+        const base = drag.orig.get(drag.single)!.rotation;
+        let a = base + delta;
+        if (e.shiftKey) a = Math.round(a / 15) * 15;
+        else { const near = Math.round(a / 90) * 90; if (Math.abs(a - near) < 4) a = near; }
+        delta = a - base;
+      } else if (e.shiftKey) delta = Math.round(delta / 15) * 15;
+      applyRotation(drag.orig, drag.c, delta);
+      showTip(e.clientX, e.clientY, `${Math.round(normDeg(drag.single ? drag.orig.get(drag.single)!.rotation + delta : delta))}°`);
+      markDirty();
+      R.render();
+      drawOverlay();
+      break;
+    }
     case "end": {
       const el = S.board.els.get(drag.id);
       if (!el) return;
@@ -855,17 +1296,20 @@ viewport.addEventListener("pointermove", (e) => {
     case "create": {
       const [sx, sy] = drag.start;
       if (!drag.id) {
-        if (Math.hypot(wx - sx, wy - sy) < 4) return;
+        if (Math.hypot(wx - sx, wy - sy) * S.view.z < 4) return;
         drag.id = createAt(drag.tool, sx, sy, 10, 10);
       }
       const el = S.board.els.get(drag.id!);
       if (!el) return;
-      el.x = Math.round(Math.min(sx, wx));
-      el.y = Math.round(Math.min(sy, wy));
-      if (el.type === "text") el.wrap = Math.max(40, Math.round(Math.abs(wx - sx)));
+      let x2 = wx, y2 = wy;
+      if (settings.snapGrid && !noSnap) { x2 = toGrid(x2); y2 = toGrid(y2); }
+      el.x = Math.round(Math.min(sx, x2));
+      el.y = Math.round(Math.min(sy, y2));
+      if (el.type === "text") el.wrap = Math.max(40, Math.round(Math.abs(x2 - sx)));
       else {
-        el.w = Math.max(20, Math.round(Math.abs(wx - sx)));
-        el.h = Math.max(20, Math.round(Math.abs(wy - sy)));
+        el.w = Math.max(20, Math.round(Math.abs(x2 - sx)));
+        el.h = Math.max(20, Math.round(Math.abs(y2 - sy)));
+        if (e.shiftKey) el.w = el.h = Math.max(el.w, el.h);
       }
       R.render();
       drawOverlay();
@@ -883,29 +1327,44 @@ viewport.addEventListener("pointermove", (e) => {
     }
     case "arrow": {
       if (!drag.id) {
-        if (Math.hypot(wx - drag.start[0], wy - drag.start[1]) < 6) return;
+        if (Math.hypot(wx - drag.start[0], wy - drag.start[1]) * S.view.z < 6) return;
         const [id] = nextId(S.board);
         pushHistory();
-        addElements([{ id, type: "arrow", from: drag.from, to: [Math.round(wx), Math.round(wy)] } as El]);
+        const a: El = { id, type: "arrow", from: drag.from, to: [Math.round(wx), Math.round(wy)] };
+        if (drag.fromSide) a.fromSide = drag.fromSide;
+        addElements([a]);
         drag.id = id;
+        S.hover = null;
         markDirty();
       }
       const el = S.board.els.get(drag.id)!;
-      const tgt = elementAt(e.clientX, e.clientY);
+      const tgt = elementAt(e.clientX, e.clientY, drag.id);
       el.to = tgt && tgt.id !== el.from ? tgt.id : [Math.round(wx), Math.round(wy)];
       R.render();
+      drawOverlay();
       break;
     }
+    case "erase":
+      eraseAt(e.clientX, e.clientY);
+      break;
   }
 });
 
-viewport.addEventListener("pointerup", (e) => {
+function endPointer(e: PointerEvent) {
+  if (e.pointerType === "touch") {
+    touches.delete(e.pointerId);
+    if (pinch) {
+      if (touches.size < 2) pinch = null;
+      return;
+    }
+  }
   const d = drag;
   drag = null;
+  S.guides = null;
+  hideTip();
   viewport.classList.remove("panning");
   marqueeEl.hidden = true;
   if (!d) return;
-  const [wx, wy] = toWorld(e.clientX, e.clientY);
   switch (d.kind) {
     case "end": {
       const el = S.board.els.get(d.id);
@@ -929,31 +1388,65 @@ viewport.addEventListener("pointerup", (e) => {
       if (el && ["shape", "text", "container"].includes(el.type)) editElement(d.id);
       break;
     }
-    case "arrow":
-      if (d.id) {
-        select([d.id]);
-        S.tool = "select";
+    case "arrow": {
+      if (!d.id) {
+        renderAll();
+        break;
       }
+      const a = S.board.els.get(d.id)!;
+      const src = typeof a.from === "string" ? S.board.els.get(a.from) : null;
+      // 接続点から何もない所へ引いたら、同じ形のブロックを作ってつなぐ
+      if (Array.isArray(a.to) && d.fromSide && src && (src.type === "shape" || src.type === "note")) {
+        const nb = cloneShapeAt(src, a.to as Pt);
+        a.to = nb.id;
+        S.board.els.set(nb.id, nb);
+        insertOrder(nb);
+        S.tool = "select";
+        select([nb.id]);
+        renderAll();
+        editElement(nb.id);
+        break;
+      }
+      select([d.id]);
+      S.tool = "select";
       renderAll();
       break;
-    case "pen":
-      renderAll();
-      break;
+    }
     case "move":
-    case "resize":
+      if (d.dup) toast("複製しました");
       renderAll();
       break;
     default:
-      drawProps();
+      renderAll();
   }
-  void wx;
-  void wy;
+}
+viewport.addEventListener("pointerup", endPointer);
+viewport.addEventListener("pointercancel", endPointer);
+viewport.addEventListener("pointerleave", () => {
+  if (S.hover && !drag) {
+    S.hover = null;
+    drawOverlay();
+  }
 });
+
+/** 角度のヒント */
+function showTip(cx: number, cy: number, text: string) {
+  const t = $("#tip");
+  const r = viewport.getBoundingClientRect();
+  t.hidden = false;
+  t.textContent = text;
+  t.style.left = `${cx - r.left + 14}px`;
+  t.style.top = `${cy - r.top + 14}px`;
+}
+function hideTip() {
+  $("#tip").hidden = true;
+}
 
 function createAt(tool: Tool, x: number, y: number, w?: number, h?: number): string | null {
   const [id] = nextId(S.board);
   let el: El;
-  const X = Math.round(x), Y = Math.round(y);
+  let X = Math.round(x), Y = Math.round(y);
+  if (settings.snapGrid) { X = toGrid(X); Y = toGrid(Y); }
   switch (tool) {
     case "sticky":
       el = { id, type: "shape", kind: "rounded", x: X, y: Y, w: w ?? 200, h: h ?? 140, color: "yellow", text: "" };
@@ -984,20 +1477,43 @@ function createAt(tool: Tool, x: number, y: number, w?: number, h?: number): str
   return id;
 }
 
-function doResize(d: Extract<Drag, { kind: "resize" }>, wx: number, wy: number, keepRatio: boolean) {
+/** 回転を考えたリサイズ（回転していなければ端を吸着） */
+function doResize(d: Extract<Drag, { kind: "resize" }>, wx: number, wy: number, keepRatio: boolean, noSnap: boolean) {
   const el = S.board.els.get(d.id);
   if (!el) return;
   if (!d.pushed) {
     pushHistory();
     d.pushed = true;
   }
-  const o = d.orig, b = d.box, hd = d.handle;
+  const o = d.orig, b = d.raw, hd = d.handle;
+  const rot = rotOf(o);
+  const c: Pt = [b.x + b.w / 2, b.y + b.h / 2];
+  const [lx, ly] = rotatePt([wx, wy], c, -rot);
   let x1 = b.x, y1 = b.y, x2 = b.x + b.w, y2 = b.y + b.h;
-  if (hd.includes("w")) x1 = Math.min(wx, x2 - 20);
-  if (hd.includes("e")) x2 = Math.max(wx, x1 + 20);
-  if (hd.includes("n")) y1 = Math.min(wy, y2 - 20);
-  if (hd.includes("s")) y2 = Math.max(wy, y1 + 20);
-  const imageRatio = el.type === "image" && hd.length === 2;
+  if (hd.includes("w")) x1 = Math.min(lx, x2 - 20);
+  if (hd.includes("e")) x2 = Math.max(lx, x1 + 20);
+  if (hd.includes("n")) y1 = Math.min(ly, y2 - 20);
+  if (hd.includes("s")) y2 = Math.max(ly, y1 + 20);
+  S.guides = null;
+  if (!rot && !noSnap) {
+    if (settings.snapGrid) {
+      if (hd.includes("w")) x1 = toGrid(x1);
+      if (hd.includes("e")) x2 = toGrid(x2);
+      if (hd.includes("n")) y1 = toGrid(y1);
+      if (hd.includes("s")) y2 = toGrid(y2);
+    } else if (settings.guides) {
+      const th = 6 / S.view.z;
+      const xs = d.others.flatMap((q) => [q.x, q.x + q.w / 2, q.x + q.w]);
+      const ys = d.others.flatMap((q) => [q.y, q.y + q.h / 2, q.y + q.h]);
+      const sv = (v: number, lines: number[]) => snapValue(v, lines, th) ?? v;
+      if (hd.includes("w")) x1 = sv(x1, xs);
+      if (hd.includes("e")) x2 = sv(x2, xs);
+      if (hd.includes("n")) y1 = sv(y1, ys);
+      if (hd.includes("s")) y2 = sv(y2, ys);
+      S.guides = linesFor({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 }, d.others);
+    }
+  }
+  const imageRatio = el.type === "image" && typeof el.sketch !== "string" && hd.length === 2;
   if ((keepRatio || imageRatio || el.type === "sticker") && hd.length === 2 && b.h > 0) {
     const ratio = b.w / b.h;
     const nw = x2 - x1, nh = y2 - y1;
@@ -1009,10 +1525,20 @@ function doResize(d: Extract<Drag, { kind: "resize" }>, wx: number, wy: number, 
       if (hd.includes("n")) y1 = y2 - h2; else y2 = y1 + h2;
     }
   }
+  if (rot) {
+    // 動かさない側（反対の角・辺）が画面上で止まるように、全体をずらす
+    const ax = hd.includes("w") ? x2 : hd.includes("e") ? x1 : (x1 + x2) / 2;
+    const ay = hd.includes("n") ? y2 : hd.includes("s") ? y1 : (y1 + y2) / 2;
+    const before = rotatePt([ax, ay], c, rot);
+    const after = rotatePt([ax, ay], [(x1 + x2) / 2, (y1 + y2) / 2], rot);
+    const sx = before[0] - after[0], sy = before[1] - after[1];
+    x1 += sx; x2 += sx; y1 += sy; y2 += sy;
+  }
   const nw = Math.round(x2 - x1), nh = Math.round(y2 - y1);
   switch (el.type) {
     case "text":
       el.x = Math.round(x1);
+      el.y = Math.round(y1);
       el.wrap = nw;
       break;
     case "stroke": {
@@ -1026,10 +1552,8 @@ function doResize(d: Extract<Drag, { kind: "resize" }>, wx: number, wy: number, 
     case "image":
       el.x = Math.round(x1);
       el.w = nw;
-      if (typeof el.sketch !== "string") {
-        el.y = Math.round(y1);
-        el.h = nh;
-      }
+      el.y = Math.round(y1);
+      if (typeof el.sketch !== "string") el.h = nh;
       break;
     case "sticker":
       el.w = nw;
@@ -1045,8 +1569,81 @@ function doResize(d: Extract<Drag, { kind: "resize" }>, wx: number, wy: number, 
   drawOverlay();
 }
 
+/** 複数選択をまとめて拡大縮小 */
+function doGroupResize(d: Extract<Drag, { kind: "gresize" }>, wx: number, wy: number, keepRatio: boolean) {
+  if (!d.pushed) {
+    pushHistory();
+    d.pushed = true;
+  }
+  const u = d.box, hd = d.handle;
+  let x1 = u.x, y1 = u.y, x2 = u.x + u.w, y2 = u.y + u.h;
+  if (hd.includes("w")) x1 = Math.min(wx, x2 - 20);
+  if (hd.includes("e")) x2 = Math.max(wx, x1 + 20);
+  if (hd.includes("n")) y1 = Math.min(wy, y2 - 20);
+  if (hd.includes("s")) y2 = Math.max(wy, y1 + 20);
+  let sx = (x2 - x1) / Math.max(1, u.w), sy = (y2 - y1) / Math.max(1, u.h);
+  if (hd.length === 1) { if (hd === "n" || hd === "s") sx = keepRatio ? sy : 1; else sy = keepRatio ? sx : 1; }
+  else if (keepRatio) { const s = Math.max(sx, sy); sx = sy = s; }
+  const ox = hd.includes("w") ? u.x + u.w : u.x, oy = hd.includes("n") ? u.y + u.h : u.y;
+  const map = (p: Pt): Pt => [ox + (p[0] - ox) * sx, oy + (p[1] - oy) * sy];
+  for (const [id, o] of d.orig) {
+    const el = S.board.els.get(id);
+    if (!el) continue;
+    if (el.type === "arrow") {
+      if (Array.isArray(o.from)) el.from = map(o.from as Pt).map(Math.round);
+      if (Array.isArray(o.to)) el.to = map(o.to as Pt).map(Math.round);
+      continue;
+    }
+    const rb = o.raw;
+    if (!rb || typeof o.x !== "number") continue;
+    const [ncx, ncy] = map([rb.x + rb.w / 2, rb.y + rb.h / 2]);
+    const resizable = ["shape", "container", "note", "html"].includes(el.type) || (el.type === "image" && typeof el.sketch !== "string");
+    if (el.type === "stroke") {
+      el.x = Math.round(map([o.x ?? 0, 0])[0]);
+      el.y = Math.round(map([0, o.y ?? 0])[1]);
+      el.points = o.points!.map((v, i) => Math.round(i % 2 === 0 ? map([(o.x ?? 0) + v, 0])[0] - el.x! : map([0, (o.y ?? 0) + v])[1] - el.y!));
+    } else if (resizable) {
+      el.w = Math.max(10, Math.round((o.w ?? rb.w) * sx));
+      el.h = Math.max(10, Math.round((o.h ?? rb.h) * sy));
+      el.x = Math.round(ncx - el.w / 2);
+      el.y = Math.round(ncy - el.h / 2);
+    } else {
+      if (el.type === "text" && o.wrap) el.wrap = Math.max(40, Math.round(o.wrap * sx));
+      if (el.type === "image") el.w = Math.max(40, Math.round((o.w ?? rb.w) * sx));
+      el.x = Math.round((o.x ?? 0) + ncx - (rb.x + rb.w / 2) - (el.type === "text" && o.wrap ? ((el.wrap - o.wrap) / 2) : 0));
+      el.y = Math.round((o.y ?? 0) + ncy - (rb.y + rb.h / 2));
+    }
+  }
+  markDirty();
+  R.render();
+  drawOverlay();
+}
+
+/** 中心 c のまわりに delta 度回す（1 つならその場で回転） */
+function applyRotation(orig: Map<string, ItemOrig>, c: Pt, delta: number) {
+  for (const [id, o] of orig) {
+    const el = S.board.els.get(id);
+    if (!el) continue;
+    if (el.type === "arrow") {
+      if (Array.isArray(o.from)) el.from = rotatePt(o.from as Pt, c, delta).map(Math.round);
+      if (Array.isArray(o.to)) el.to = rotatePt(o.to as Pt, c, delta).map(Math.round);
+      continue;
+    }
+    const rb = o.raw;
+    if (!rb || typeof o.x !== "number") continue;
+    const oc: Pt = [rb.x + rb.w / 2, rb.y + rb.h / 2];
+    const nc = rotatePt(oc, c, delta);
+    el.x = Math.round((o.x ?? 0) + nc[0] - oc[0]);
+    el.y = Math.round((o.y ?? 0) + nc[1] - oc[1]);
+    const r = normDeg(o.rotation + delta);
+    if (r) el.rotation = r;
+    else delete el.rotation;
+  }
+}
+
 viewport.addEventListener("dblclick", (e) => {
   if (S.play) return;
+  if ((e.target as HTMLElement).closest?.("#hud")) return;
   // pointer capture のせいで e.target は viewport になるので、位置から引き直す
   const target = document.elementFromPoint(e.clientX, e.clientY);
   const el = hitElement(target);
@@ -1065,14 +1662,17 @@ viewport.addEventListener("dblclick", (e) => {
 viewport.addEventListener(
   "wheel",
   (e) => {
-    if ((e.target as HTMLElement).closest?.(".inline-editor")) return;
+    if ((e.target as HTMLElement).closest?.(".inline-editor, #hud")) return;
     e.preventDefault();
+    if (gesture) return; // WebKit のピンチ中は gesture イベントで処理する
+    cancelAnimationFrame(viewAnim);
     const r = viewport.getBoundingClientRect();
     if (e.ctrlKey || e.metaKey) {
       zoomAt(Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0025)), e.clientX - r.left, e.clientY - r.top);
     } else {
-      S.view.x -= e.deltaX;
-      S.view.y -= e.deltaY;
+      const k = e.deltaMode === 1 ? 16 : 1;
+      S.view.x -= (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * k;
+      S.view.y -= (e.shiftKey && !e.deltaX ? 0 : e.deltaY) * k;
       applyView();
       drawOverlay();
       hideEditor(true);
@@ -1081,13 +1681,41 @@ viewport.addEventListener(
   { passive: false },
 );
 
+// macOS（WKWebView）のトラックパッドのピンチ
+viewport.addEventListener("gesturestart", (e: any) => {
+  e.preventDefault();
+  gesture = { z0: S.view.z };
+});
+viewport.addEventListener("gesturechange", (e: any) => {
+  e.preventDefault();
+  if (!gesture) return;
+  const r = viewport.getBoundingClientRect();
+  zoomTo(gesture.z0 * e.scale, e.clientX - r.left, e.clientY - r.top);
+});
+viewport.addEventListener("gestureend", (e: any) => {
+  e.preventDefault();
+  gesture = null;
+});
+
 // ---------------- キーボード ----------------
+
+const SIDE_KEYS: Record<string, Side> = { ArrowUp: "top", ArrowRight: "right", ArrowDown: "bottom", ArrowLeft: "left" };
 
 window.addEventListener("keydown", (e) => {
   const t = e.target as HTMLElement;
-  if (t.closest("input, textarea, select")) return;
+  if (t.closest("input, textarea, select")) {
+    if (e.key === "Escape" && t.closest("#search")) closeSearch();
+    return;
+  }
+  if (menuEl && e.key === "Escape") return closeMenu();
+  if (!$("#help").hidden) {
+    if (e.key === "Escape" || e.key === "?") toggleHelp(false);
+    return;
+  }
+  if (P.on) return presentKey(e);
   const mod = e.metaKey || e.ctrlKey;
   const k = e.key.toLowerCase();
+  const code = e.code;
   if (k === " ") {
     spaceDown = true;
     viewport.classList.add("grab");
@@ -1095,25 +1723,42 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (mod && k === "s") { e.preventDefault(); return void cmdSave(e.shiftKey); }
-  if (mod && k === "o") { e.preventDefault(); return void cmdOpen(); }
+  if (mod && k === "o" && !e.shiftKey) { e.preventDefault(); return void cmdOpen(); }
   if (mod && k === "z") { e.preventDefault(); return e.shiftKey ? undoRedo(S.redo, S.undo) : undoRedo(S.undo, S.redo); }
   if (mod && k === "y") { e.preventDefault(); return undoRedo(S.redo, S.undo); }
+  if (mod && k === "f") { e.preventDefault(); return openSearch(); }
+  if (mod && (k === "=" || k === "+" || code === "Equal" || code === "NumpadAdd")) { e.preventDefault(); return zoomStep(1); }
+  if (mod && (k === "-" || code === "Minus" || code === "NumpadSubtract")) { e.preventDefault(); return zoomStep(-1); }
+  if (mod && k === "0") { e.preventDefault(); return fit(true); }
+  if (e.key === "F5") { e.preventDefault(); return startPresentation(); }
   if (S.play) {
     if (k === "escape") togglePlay(false);
+    if (k === "l") toggleLaserTool();
     return;
   }
+  if (mod && e.altKey && code === "KeyC") { e.preventDefault(); return copyStyle(); }
+  if (mod && e.altKey && code === "KeyV") { e.preventDefault(); return pasteStyle(); }
+  if (mod && e.shiftKey && code === "KeyO") { e.preventDefault(); return toggleOutline(); }
+  if (mod && SIDE_KEYS[e.key] && S.sel.size === 1) { e.preventDefault(); return quickAdd([...S.sel][0], SIDE_KEYS[e.key]); }
   if (mod && k === "a") { e.preventDefault(); return select(R.visible().map((x) => x.id)); }
   if (mod && k === "c") { copySel(); return; }
   if (mod && k === "x") { copySel(); cmdDelete(); return; }
   if (mod && k === "d") { e.preventDefault(); return cmdDuplicate(); }
   if (mod && k === "g") { e.preventDefault(); return cmdGroup(!e.shiftKey); }
-  if (mod && (k === "=" || k === "+")) { e.preventDefault(); return zoomAt(1.2, viewport.clientWidth / 2, viewport.clientHeight / 2); }
-  if (mod && k === "-") { e.preventDefault(); return zoomAt(1 / 1.2, viewport.clientWidth / 2, viewport.clientHeight / 2); }
-  if (mod && k === "0") { e.preventDefault(); S.view.z = 1; return fit(); }
+  if (e.altKey && !mod) {
+    const al: Record<string, () => void> = {
+      KeyA: () => alignSel("left"), KeyD: () => alignSel("right"), KeyW: () => alignSel("top"), KeyS: () => alignSel("bottom"),
+      KeyH: () => (e.shiftKey ? distributeSel("h") : alignSel("hcenter")), KeyV: () => (e.shiftKey ? distributeSel("v") : alignSel("vcenter")),
+    };
+    if (al[code]) { e.preventDefault(); return al[code](); }
+  }
   if (mod) return;
   if (k === "delete" || k === "backspace") { e.preventDefault(); return cmdDelete(); }
   if (k === "escape") { S.tool = "select"; R.live.clear(); select([]); return renderAll(); }
-  if (e.shiftKey && (k === "!" || e.code === "Digit1")) return fit();
+  if (e.shiftKey && code === "Digit1") return fit(true);
+  if (e.shiftKey && code === "Digit2") return fitSelection();
+  if (e.shiftKey && code === "Digit0") return zoomTo(1, undefined, undefined, true);
+  if (e.key === "?") return toggleHelp(true);
   if (k === "]") return cmdOrder(true);
   if (k === "[") return cmdOrder(false);
   if (k === "enter" && S.sel.size === 1) { e.preventDefault(); return editElement([...S.sel][0]); }
@@ -1127,15 +1772,15 @@ window.addEventListener("keydown", (e) => {
         const el = S.board.els.get(id)!;
         if (el.type === "arrow") {
           for (const end of ["from", "to"]) if (Array.isArray(el[end])) el[end] = [el[end][0] + arrows[k][0] * step, el[end][1] + arrows[k][1] * step];
-        } else {
-          el.x = (el.x ?? 0) + arrows[k][0] * step;
+        } else if (typeof el.x === "number") {
+          el.x += arrows[k][0] * step;
           el.y = (el.y ?? 0) + arrows[k][1] * step;
         }
       }
     });
   }
-  const toolKeys: Record<string, Tool> = { v: "select", h: "hand", n: "sticky", r: "rect", o: "ellipse", d: "diamond", t: "text", f: "section", a: "arrow", p: "pen" };
-  if (toolKeys[k]) { S.tool = toolKeys[k]; drawTools(); return; }
+  const toolKeys: Record<string, Tool> = { v: "select", h: "hand", n: "sticky", r: "rect", o: "ellipse", d: "diamond", t: "text", f: "section", a: "arrow", p: "pen", e: "eraser", l: "laser" };
+  if (toolKeys[k] && !e.shiftKey && !e.altKey) { setTool(toolKeys[k]); return; }
 });
 window.addEventListener("keyup", (e) => {
   if (e.key === " ") {
@@ -1252,6 +1897,8 @@ const TOOLS: [Tool, string, string][] = [
   ["section", "⬚", "セクション (F)"],
   ["arrow", "→", "矢印 (A)"],
   ["pen", "✎", "ペン (P)"],
+  ["eraser", "⌫", "消しゴム（ペン線を消す） (E)"],
+  ["laser", "◉", "レーザーポインタ (L)"],
   ["image", "🖼", "画像を挿入"],
 ];
 
@@ -1266,9 +1913,20 @@ function drawTools() {
     b.disabled = S.play;
     b.onclick = () => {
       if (t === "image") return pickImage();
-      S.tool = t;
-      drawTools();
+      setTool(t);
     };
+    nav.appendChild(b);
+  }
+  nav.appendChild(document.createElement("hr"));
+  for (const [icon, label, on, fn] of [
+    ["⌕", "検索 (Ctrl+F)", !$("#search").hidden, () => openSearch()],
+    ["☰", "要素一覧 (Ctrl+Shift+O)", !$("#outline").hidden, () => toggleOutline()],
+  ] as [string, string, boolean, () => void][]) {
+    const b = document.createElement("button");
+    b.textContent = icon;
+    b.title = label;
+    b.className = on ? "on" : "";
+    b.onclick = fn;
     nav.appendChild(b);
   }
   const sep = document.createElement("hr");
@@ -1415,6 +2073,36 @@ function drawProps() {
     btn(R.live.has(els[0].id) ? "操作中" : "操作する", "埋め込みを操作（Esc で戻る）", () => { R.live.add(els[0].id); renderAll(); }, R.live.has(els[0].id));
     sep();
   }
+  const units = alignUnits().length;
+  if (units >= 2) {
+    for (const [l, t, k] of [["⇤", "左揃え (Alt+A)", "left"], ["⇹", "左右中央 (Alt+H)", "hcenter"], ["⇥", "右揃え (Alt+D)", "right"], ["⤒", "上揃え (Alt+W)", "top"], ["⇳", "上下中央 (Alt+V)", "vcenter"], ["⤓", "下揃え (Alt+S)", "bottom"]] as [string, string, AlignKind][]) btn(l, t, () => alignSel(k));
+    if (units >= 3) {
+      btn("|||", "横に等間隔 (Alt+Shift+H)", () => distributeSel("h"));
+      btn("☰", "縦に等間隔 (Alt+Shift+V)", () => distributeSel("v"));
+    }
+    sep();
+  }
+  const rotatable = els.filter((e) => e.type !== "arrow" && e.type !== "sticker");
+  if (rotatable.length === 1) {
+    const el = rotatable[0];
+    const inp = document.createElement("input");
+    inp.type = "number";
+    inp.className = "rot-input";
+    inp.step = "1";
+    inp.title = "回転（度）";
+    inp.value = String(Math.round(rotOf(el)));
+    inp.onchange = () => {
+      const v = normDeg(Number(inp.value) || 0);
+      setProp("rotation", v || undefined, (e) => e.id === el.id);
+    };
+    addLabel("回転");
+    box.appendChild(inp);
+    btn("↻", "90° 回転", () => rotateSelBy(90));
+    sep();
+  } else if (rotatable.length > 1) {
+    btn("↻", "まとめて 90° 回転", () => rotateSelBy(90));
+    sep();
+  }
   btn("⧉", "複製 (Ctrl+D)", () => cmdDuplicate());
   btn("前面", "最前面へ (])", () => cmdOrder(true));
   btn("背面", "最背面へ ([)", () => cmdOrder(false));
@@ -1458,14 +2146,7 @@ function drawPages() {
     b.className = "page" + (p.id === S.page ? " on" : "");
     b.textContent = p.name;
     b.title = "ダブルクリックで名前を変更";
-    b.onclick = () => {
-      if (S.page === p.id) return;
-      S.page = p.id;
-      S.sel.clear();
-      R.live.clear();
-      renderAll();
-      fit();
-    };
+    b.onclick = () => gotoPage(p.id);
     b.ondblclick = () => {
       const inp = document.createElement("input");
       inp.value = p.name;
@@ -1492,9 +2173,7 @@ function drawPages() {
     const at = Math.max(0, ...S.board.pages.map((p) => p.at)) + 1;
     const id = `p${i}`;
     commit(() => S.board.pages.push({ id, name: `ページ ${pages.length + 1}`, at }));
-    S.page = id;
-    renderAll();
-    fit();
+    gotoPage(id);
   };
   f.appendChild(add);
   if (pages.length > 1) {
@@ -1554,6 +2233,774 @@ document.addEventListener("wb:layout", () => drawOverlay());
 window.addEventListener("resize", () => drawOverlay());
 viewport.tabIndex = 0;
 
+// ---------------- ツールの切り替え ----------------
+
+function setTool(t: Tool) {
+  S.tool = t;
+  S.hover = null;
+  if (t !== "laser") clearLaser();
+  drawTools();
+  drawOverlay();
+}
+
+function toggleLaserTool() {
+  if (S.play) {
+    P.laser = !P.laser;
+    if (!P.laser) clearLaser();
+    drawPresentBar();
+    viewport.dataset.tool = P.laser ? "laser" : "play";
+    return;
+  }
+  setTool(S.tool === "laser" ? "select" : "laser");
+}
+
+// ---------------- 複製・クイック追加 ----------------
+
+/** ids を複製して新しい id の対応を返す（履歴は呼ぶ側で積む） */
+function duplicateIds(ids: string[], offset = 0): Map<string, string> {
+  const set = new Set(ids);
+  // 両端が複製に含まれる矢印も一緒に
+  for (const e of S.board.els.values()) if (e.type === "arrow" && set.has(e.from) && set.has(e.to)) set.add(e.id);
+  const src = S.board.order.filter((id) => set.has(id)).map((id) => S.board.els.get(id)!);
+  const newIds = nextId(S.board, src.length);
+  const map = new Map(src.map((e, i) => [e.id, newIds[i]]));
+  const gmap = new Map<string, string>();
+  const out: El[] = src.map((e) => {
+    const n: El = structuredClone(e);
+    n.id = map.get(e.id)!;
+    delete n.locked;
+    if (typeof n.x === "number") n.x += offset;
+    if (typeof n.y === "number") n.y += offset;
+    for (const k of ["from", "to"]) {
+      if (typeof n[k] === "string") n[k] = map.get(n[k]) ?? n[k];
+      else if (Array.isArray(n[k])) n[k] = [n[k][0] + offset, n[k][1] + offset];
+    }
+    if (n.type === "sticker" && typeof n.on === "string") n.on = map.get(n.on) ?? n.on;
+    if (n.groups) n.groups = n.groups.map((g) => gmap.get(g) ?? (gmap.set(g, newGroupId()), gmap.get(g)!));
+    return n;
+  });
+  addElements(out);
+  return map;
+}
+
+/** src と同じ見た目の空のブロックを、中心が c になるように作る（ボードにはまだ入れない） */
+function cloneShapeAt(src: El, c: Pt): El {
+  const [id] = nextId(S.board);
+  const w = src.w ?? 200, h = src.h ?? 100;
+  const n: El = { id, type: src.type, x: Math.round(c[0] - w / 2), y: Math.round(c[1] - h / 2), w, h, text: "" };
+  for (const k of ["kind", "color", "size", "textAlign", "stroke", "hollow"]) if (src[k] !== undefined) n[k] = src[k];
+  if (S.page !== "p1") n.page = S.page;
+  return n;
+}
+
+const OPP: Record<Side, Side> = { top: "bottom", bottom: "top", left: "right", right: "left" };
+
+/** 選んだブロックの隣に、同じ形のブロックを矢印付きで足す */
+function quickAdd(id: string, side: Side) {
+  const src = S.board.els.get(id);
+  const b = R.rawBox(id);
+  if (!src || !b || (src.type !== "shape" && src.type !== "note")) return;
+  const gap = 72;
+  const dir: Pt = { top: [0, -1], bottom: [0, 1], left: [-1, 0], right: [1, 0] }[side] as Pt;
+  const step = dir[0] ? b.w + gap : b.h + gap;
+  let c: Pt = [b.x + b.w / 2 + dir[0] * step, b.y + b.h / 2 + dir[1] * step];
+  // 空いている所まで進める
+  const others = R.visible().filter((e) => e.type !== "arrow" && e.type !== "container" && e.type !== "stroke").map((e) => R.boxOf(e.id)).filter((x): x is Box => !!x);
+  for (let i = 0; i < 12; i++) {
+    const nb: Box = { x: c[0] - b.w / 2 - 12, y: c[1] - b.h / 2 - 12, w: b.w + 24, h: b.h + 24 };
+    if (!others.some((o) => intersects(o, nb))) break;
+    c = [c[0] + dir[0] * (dir[0] ? b.w + 24 : 0) + (dir[0] ? 0 : b.w + 24), c[1] + dir[1] * (dir[1] ? b.h + 24 : 0)];
+  }
+  const n = cloneShapeAt(src, c);
+  const [aid] = nextId(S.board, 2).slice(1);
+  commit(() => {
+    addElements([n, { id: aid, type: "arrow", from: id, to: n.id, fromSide: side, toSide: OPP[side] } as El]);
+    select([n.id]);
+  });
+  const nb = R.boxOf(n.id);
+  const vr = viewport.getBoundingClientRect();
+  if (nb) {
+    const s = toScreen(nb);
+    if (s.x < 0 || s.y < 0 || s.x + s.w > vr.width || s.y + s.h > vr.height) centerOn(nb);
+  }
+  editElement(n.id);
+}
+
+// ---------------- 消しゴム ----------------
+
+function eraseAt(cx: number, cy: number) {
+  const d = drag;
+  if (!d || d.kind !== "erase") return;
+  const hits = new Set<string>();
+  for (const [ox, oy] of [[0, 0], [-6, 0], [6, 0], [0, -6], [0, 6]]) {
+    for (const node of document.elementsFromPoint(cx + ox, cy + oy)) {
+      const el = (node as HTMLElement).closest?.(".el-stroke") as HTMLElement | null;
+      if (el && world.contains(el)) hits.add(el.dataset.id!);
+    }
+  }
+  const ids = [...hits].filter((id) => !S.board.els.get(id)?.locked);
+  if (!ids.length) return;
+  if (!d.pushed) {
+    pushHistory();
+    d.pushed = true;
+  }
+  removeIds(ids);
+  markDirty();
+  R.render();
+}
+
+// ---------------- レーザーポインタ ----------------
+
+const laserPts: { x: number; y: number; t: number }[] = [];
+let laserAnim = 0;
+
+function laserAdd(cx: number, cy: number) {
+  const r = viewport.getBoundingClientRect();
+  laserPts.push({ x: cx - r.left, y: cy - r.top, t: performance.now() });
+  if (!laserAnim) laserAnim = requestAnimationFrame(drawLaser);
+}
+
+function clearLaser() {
+  laserPts.length = 0;
+  const cv = $<HTMLCanvasElement>("#laser");
+  cv.getContext("2d")!.clearRect(0, 0, cv.width, cv.height);
+}
+
+function drawLaser() {
+  laserAnim = 0;
+  const cv = $<HTMLCanvasElement>("#laser");
+  const dpr = devicePixelRatio || 1;
+  const r = viewport.getBoundingClientRect();
+  if (cv.width !== Math.round(r.width * dpr) || cv.height !== Math.round(r.height * dpr)) {
+    cv.width = Math.round(r.width * dpr);
+    cv.height = Math.round(r.height * dpr);
+  }
+  const g = cv.getContext("2d")!;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, r.width, r.height);
+  const now = performance.now();
+  const LIFE = 700;
+  while (laserPts.length && now - laserPts[0].t > LIFE) laserPts.shift();
+  g.lineCap = "round";
+  g.lineJoin = "round";
+  for (let i = 1; i < laserPts.length; i++) {
+    const a = laserPts[i - 1], b = laserPts[i];
+    const k = 1 - (now - b.t) / LIFE;
+    g.strokeStyle = `rgba(232, 60, 48, ${0.85 * k})`;
+    g.lineWidth = 2 + 5 * k;
+    g.beginPath();
+    g.moveTo(a.x, a.y);
+    g.lineTo(b.x, b.y);
+    g.stroke();
+  }
+  const last = laserPts[laserPts.length - 1];
+  if (last) {
+    g.fillStyle = "rgba(232, 60, 48, 0.9)";
+    g.beginPath();
+    g.arc(last.x, last.y, 5, 0, Math.PI * 2);
+    g.fill();
+  }
+  if (laserPts.length) laserAnim = requestAnimationFrame(drawLaser);
+}
+
+// ---------------- 書式のコピー ----------------
+
+const STYLE_KEYS = ["color", "stroke", "size", "textAlign", "kind", "hollow", "dash", "heads", "head", "width"];
+
+function copyStyle() {
+  const el = [...S.sel].map((id) => S.board.els.get(id)).find(Boolean);
+  if (!el) return;
+  const st: Record<string, any> = { __type: el.type };
+  for (const k of STYLE_KEYS) if (el[k] !== undefined) st[k] = structuredClone(el[k]);
+  S.styleClip = st;
+  toast("書式をコピーしました（Ctrl+Alt+V で貼り付け）");
+}
+
+function pasteStyle() {
+  const st = S.styleClip;
+  if (!st || !S.sel.size) return;
+  const allowed: Record<string, string[]> = {
+    shape: ["color", "stroke", "size", "textAlign", "kind", "hollow"],
+    note: ["color", "size", "textAlign"],
+    container: ["color"],
+    text: ["color", "size", "textAlign"],
+    arrow: ["color", "dash", "heads", "head", "width"],
+    stroke: ["color", "width"],
+    table: ["size", "textAlign"],
+  };
+  commit(() => {
+    for (const id of S.sel) {
+      const el = S.board.els.get(id);
+      if (!el || el.locked) continue;
+      const keys = allowed[el.type] ?? [];
+      for (const k of keys) {
+        if (k === "color" && st.__type !== el.type && (["shape", "note", "container"].includes(el.type) !== ["shape", "note", "container"].includes(st.__type))) continue;
+        if (k === "kind" && st.__type !== "shape") continue;
+        if (st[k] !== undefined) el[k] = structuredClone(st[k]);
+        else if (st.__type === el.type) delete el[k];
+      }
+    }
+  });
+}
+
+// ---------------- 整列・等間隔 ----------------
+
+/** 整列の単位: 選択中の要素（グループは 1 つ）。矢印は除く */
+function alignUnits(): { ids: string[]; box: Box }[] {
+  const seen = new Set<string>();
+  const units: { ids: string[]; box: Box }[] = [];
+  for (const id of S.sel) {
+    if (seen.has(id)) continue;
+    const el = S.board.els.get(id);
+    if (!el || el.type === "arrow" || el.locked) continue;
+    const mates = groupMates(id).filter((m) => S.sel.has(m));
+    const ids = new Set<string>();
+    for (const m of mates) {
+      seen.add(m);
+      ids.add(m);
+      const me = S.board.els.get(m);
+      if (me?.type === "container") {
+        const cb = R.boxOf(m);
+        for (const o of R.visible()) {
+          const ob = R.boxOf(o.id);
+          if (cb && ob && o.type !== "arrow" && o.id !== m && contains(cb, ob)) ids.add(o.id);
+        }
+      }
+    }
+    for (const e of S.board.els.values()) if (e.type === "sticker" && ids.has(e.on)) ids.add(e.id);
+    const box = boxUnion(mates.map((m) => R.boxOf(m)).filter((b): b is Box => !!b));
+    if (box) units.push({ ids: [...ids], box });
+  }
+  return units;
+}
+
+function shiftIds(ids: string[], dx: number, dy: number) {
+  for (const id of ids) {
+    const el = S.board.els.get(id);
+    if (!el || typeof el.x !== "number") continue; // 場所のない投票ステッカーは動かさない
+    el.x = Math.round(el.x + dx);
+    el.y = Math.round((el.y ?? 0) + dy);
+  }
+}
+
+type AlignKind = "left" | "hcenter" | "right" | "top" | "vcenter" | "bottom";
+
+function alignSel(kind: AlignKind) {
+  const us = alignUnits();
+  if (us.length < 2) return;
+  const u = boxUnion(us.map((x) => x.box))!;
+  commit(() => {
+    for (const { ids, box } of us) {
+      const dx = kind === "left" ? u.x - box.x : kind === "right" ? u.x + u.w - (box.x + box.w) : kind === "hcenter" ? u.x + u.w / 2 - (box.x + box.w / 2) : 0;
+      const dy = kind === "top" ? u.y - box.y : kind === "bottom" ? u.y + u.h - (box.y + box.h) : kind === "vcenter" ? u.y + u.h / 2 - (box.y + box.h / 2) : 0;
+      shiftIds(ids, dx, dy);
+    }
+  });
+}
+
+function distributeSel(axis: "h" | "v") {
+  const us = alignUnits();
+  if (us.length < 3) return toast("等間隔に並べるには 3 つ以上選んでください");
+  const key = axis === "h" ? "x" : "y", len = axis === "h" ? "w" : "h";
+  us.sort((a, b) => a.box[key] - b.box[key]);
+  const first = us[0].box, last = us[us.length - 1].box;
+  const total = us.reduce((s, x) => s + x.box[len], 0);
+  const gap = (last[key] + last[len] - first[key] - total) / (us.length - 1);
+  commit(() => {
+    let pos = first[key] + first[len] + gap;
+    for (const x of us.slice(1, -1)) {
+      const d = pos - x.box[key];
+      shiftIds(x.ids, axis === "h" ? d : 0, axis === "v" ? d : 0);
+      pos += x.box[len] + gap;
+    }
+  });
+}
+
+// ---------------- メニュー（ズーム・書き出し・右クリック共通） ----------------
+
+type MenuItem = { label: string; key?: string; run: () => void; disabled?: boolean } | "sep";
+let menuEl: HTMLDivElement | null = null;
+
+function openMenu(at: HTMLElement | Pt, items: MenuItem[], dir: "down" | "up" = "down") {
+  closeMenu();
+  const m = document.createElement("div");
+  m.className = "menu";
+  for (const it of items) {
+    if (it === "sep") {
+      m.appendChild(Object.assign(document.createElement("hr"), {}));
+      continue;
+    }
+    const b = document.createElement("button");
+    b.disabled = !!it.disabled;
+    b.innerHTML = `<span>${escHtml(it.label)}</span>${it.key ? `<kbd>${escHtml(it.key)}</kbd>` : ""}`;
+    b.onclick = (e) => {
+      e.stopPropagation();
+      closeMenu();
+      it.run();
+    };
+    m.appendChild(b);
+  }
+  document.body.appendChild(m);
+  const mw = m.offsetWidth, mh = m.offsetHeight;
+  let x: number, y: number;
+  if (Array.isArray(at)) [x, y] = at;
+  else {
+    const r = at.getBoundingClientRect();
+    x = r.left;
+    y = dir === "up" ? r.top - mh - 6 : r.bottom + 4;
+  }
+  x = Math.max(4, Math.min(x, innerWidth - mw - 4));
+  y = Math.max(4, Math.min(y, innerHeight - mh - 4));
+  m.style.left = `${x}px`;
+  m.style.top = `${y}px`;
+  menuEl = m;
+}
+
+function closeMenu() {
+  menuEl?.remove();
+  menuEl = null;
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (menuEl && !(e.target as HTMLElement).closest(".menu")) closeMenu();
+}, true);
+
+function escHtml(s: string) {
+  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+}
+
+viewport.addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  if (S.play || (e.target as HTMLElement).closest?.("#hud")) return;
+  const target = document.elementFromPoint(e.clientX, e.clientY);
+  const el = hitElement(target);
+  const at: Pt = [e.clientX, e.clientY];
+  if (el && !S.sel.has(el.id)) select(groupMates(el.id));
+  if (!el) {
+    const [wx, wy] = toWorld(e.clientX, e.clientY);
+    return openMenu(at, [
+      { label: "貼り付け", key: "Ctrl+V", run: () => pasteAt([wx, wy]), disabled: !S.clipboard },
+      { label: "すべて選択", key: "Ctrl+A", run: () => select(R.visible().map((x) => x.id)) },
+      "sep",
+      { label: "付箋を追加", run: () => { const id = createAt("sticky", wx, wy); if (id) { select([id]); renderAll(); editElement(id); } } },
+      { label: "テキストを追加", run: () => { const id = createAt("text", wx, wy); if (id) { select([id]); renderAll(); editElement(id); } } },
+      "sep",
+      { label: "全体を表示", key: "Shift+1", run: () => fit(true) },
+      { label: (settings.grid ? "✓ " : "　") + "グリッドを表示", run: () => { settings.grid = !settings.grid; saveSettings(); } },
+    ]);
+  }
+  const multi = alignUnits().length >= 2;
+  const els = [...S.sel].map((id) => S.board.els.get(id)!).filter(Boolean);
+  const locked = els.every((x) => x.locked);
+  const items: MenuItem[] = [
+    { label: "切り取り", key: "Ctrl+X", run: () => { copySel(); cmdDelete(); } },
+    { label: "コピー", key: "Ctrl+C", run: copySel },
+    { label: "貼り付け", key: "Ctrl+V", run: () => pasteAt(toWorld(e.clientX, e.clientY)), disabled: !S.clipboard },
+    { label: "複製", key: "Ctrl+D", run: () => cmdDuplicate() },
+    "sep",
+    { label: "書式をコピー", key: "Ctrl+Alt+C", run: copyStyle },
+    { label: "書式を貼り付け", key: "Ctrl+Alt+V", run: pasteStyle, disabled: !S.styleClip },
+    "sep",
+    { label: "最前面へ", key: "]", run: () => cmdOrder(true) },
+    { label: "最背面へ", key: "[", run: () => cmdOrder(false) },
+  ];
+  if (multi) {
+    items.push("sep",
+      { label: "左揃え", key: "Alt+A", run: () => alignSel("left") },
+      { label: "左右中央揃え", key: "Alt+H", run: () => alignSel("hcenter") },
+      { label: "右揃え", key: "Alt+D", run: () => alignSel("right") },
+      { label: "上揃え", key: "Alt+W", run: () => alignSel("top") },
+      { label: "上下中央揃え", key: "Alt+V", run: () => alignSel("vcenter") },
+      { label: "下揃え", key: "Alt+S", run: () => alignSel("bottom") },
+      { label: "横に等間隔", key: "Alt+Shift+H", run: () => distributeSel("h"), disabled: alignUnits().length < 3 },
+      { label: "縦に等間隔", key: "Alt+Shift+V", run: () => distributeSel("v"), disabled: alignUnits().length < 3 });
+  }
+  items.push("sep");
+  if (S.sel.size > 1) items.push({ label: "グループ化", key: "Ctrl+G", run: () => cmdGroup(true) });
+  if (els.some((x) => x.groups?.length)) items.push({ label: "グループ解除", key: "Ctrl+Shift+G", run: () => cmdGroup(false) });
+  if (els.some((x) => x.rotation)) items.push({ label: "回転を戻す", run: () => setProp("rotation", undefined) });
+  items.push(
+    { label: "90° 回転", run: () => rotateSelBy(90) },
+    { label: locked ? "ロック解除" : "ロック", run: () => setProp("locked", locked ? undefined : true) },
+    "sep",
+    { label: "削除", key: "Delete", run: cmdDelete },
+  );
+  openMenu(at, items);
+});
+
+function rotateSelBy(deg: number) {
+  const ids = [...movingSet()];
+  const orig = new Map(ids.map((id) => [id, origOf(id)] as const));
+  if (ids.length === 1) {
+    const b = R.rawBox(ids[0]);
+    if (!b) return;
+    commit(() => applyRotation(orig, [b.x + b.w / 2, b.y + b.h / 2], deg));
+    return;
+  }
+  const u = boxUnion(ids.map((id) => R.boxOf(id)).filter((b): b is Box => !!b));
+  if (!u) return;
+  commit(() => applyRotation(orig, [u.x + u.w / 2, u.y + u.h / 2], deg));
+}
+
+function pasteAt(p: Pt) {
+  if (!S.clipboard) return;
+  const els = structuredClone(S.clipboard);
+  const u = boxUnion(els.filter((x) => typeof x.x === "number").map((x) => ({ x: x.x!, y: x.y!, w: x.w ?? 0, h: x.h ?? 0 })));
+  const off = u ? [Math.round(p[0] - u.x), Math.round(p[1] - u.y)] : [24, 24];
+  for (const x of els) {
+    if (typeof x.x === "number") { x.x += off[0] - 24; x.y = (x.y ?? 0) + off[1] - 24; }
+    for (const k of ["from", "to"]) if (Array.isArray(x[k])) x[k] = [x[k][0] + off[0] - 24, x[k][1] + off[1] - 24];
+  }
+  pasteEls(els);
+}
+
+// ---------------- 検索 ----------------
+
+let searchHits: { id: string; page: string }[] = [];
+let searchIdx = -1;
+
+function textOf(el: El): string {
+  const parts = [el.text, el.label, el.title, el.placeholder];
+  if (el.type === "table") for (const r of Object.values(el.rows ?? {}) as any[]) for (const [k, v] of Object.entries(r)) if (k !== "at") parts.push(String(v));
+  if (el.type === "html") parts.push(htmlTitle(String(el.html ?? "")));
+  if (typeof el.sketch === "string") parts.push(el.sketch.replace(/<[^>]+>/g, " "));
+  return parts.filter((x) => typeof x === "string" && x).join(" ");
+}
+
+function openSearch() {
+  const box = $("#search");
+  box.hidden = false;
+  const inp = $<HTMLInputElement>("#search-q");
+  inp.focus();
+  inp.select();
+  runSearch();
+}
+
+function closeSearch() {
+  $("#search").hidden = true;
+  viewport.focus();
+}
+
+function runSearch() {
+  const q = $<HTMLInputElement>("#search-q").value.trim().toLowerCase();
+  searchHits = [];
+  searchIdx = -1;
+  if (q) {
+    const pageOrder = new Map(S.board.pages.map((p) => [p.id, p.at]));
+    const hits = S.board.order
+      .map((id) => S.board.els.get(id)!)
+      .filter((el) => el && textOf(el).toLowerCase().includes(q))
+      .map((el) => ({ id: el.id, page: pageOf(el) }));
+    hits.sort((a, b) => (pageOrder.get(a.page) ?? 0) - (pageOrder.get(b.page) ?? 0));
+    searchHits = hits;
+  }
+  $("#search-count").textContent = q ? (searchHits.length ? `${searchHits.length} 件` : "見つかりません") : "";
+}
+
+function searchGo(dir: 1 | -1) {
+  if (!searchHits.length) return;
+  searchIdx = (searchIdx + dir + searchHits.length) % searchHits.length;
+  const h = searchHits[searchIdx];
+  if (h.page !== S.page) gotoPage(h.page);
+  select([h.id]);
+  const b = R.boxOf(h.id);
+  if (b) animateView(viewFor(b, 160, Math.max(S.view.z, 1)));
+  $("#search-count").textContent = `${searchIdx + 1} / ${searchHits.length}`;
+}
+
+$<HTMLInputElement>("#search-q").addEventListener("input", runSearch);
+$<HTMLInputElement>("#search-q").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); searchGo(e.shiftKey ? -1 : 1); }
+});
+$("#search-prev").onclick = () => searchGo(-1);
+$("#search-next").onclick = () => searchGo(1);
+$("#search-close").onclick = closeSearch;
+
+// ---------------- 要素一覧 ----------------
+
+const TYPE_ICON: Record<string, string> = { shape: "▢", note: "▣", container: "⬚", text: "T", arrow: "→", stroke: "✎", image: "🖼", html: "⧉", table: "▦", link: "↗", sticker: "★" };
+
+function toggleOutline(on?: boolean) {
+  const p = $("#outline");
+  p.hidden = on === undefined ? !p.hidden : !on;
+  if (!p.hidden) drawOutline();
+  drawTools();
+}
+
+function labelOf(el: El): string {
+  const t = textOf(el).replace(/[*`#]/g, "").replace(/\s+/g, " ").trim();
+  if (t) return t.slice(0, 40);
+  return { arrow: "矢印", stroke: "ペン線", image: "画像", sticker: "ステッカー" }[el.type] ?? el.type;
+}
+
+function drawOutline() {
+  const p = $("#outline");
+  p.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "ol-head";
+  head.textContent = `要素一覧 — ${S.board.pages.find((x) => x.id === S.page)?.name ?? ""}`;
+  const close = document.createElement("button");
+  close.textContent = "×";
+  close.onclick = () => toggleOutline(false);
+  head.appendChild(close);
+  p.appendChild(head);
+  const list = R.visible().filter((e) => e.type !== "arrow" && R.boxOf(e.id));
+  const sections = list.filter((e) => e.type === "container");
+  const owner = new Map<string, string>();
+  for (const el of list) {
+    if (el.type === "container") continue;
+    const b = R.boxOf(el.id);
+    if (!b) continue;
+    const sec = sections.filter((s) => { const sb = R.boxOf(s.id); return sb && contains(sb, b); }).sort((a, c) => (R.boxOf(a.id)!.w * R.boxOf(a.id)!.h) - (R.boxOf(c.id)!.w * R.boxOf(c.id)!.h))[0];
+    if (sec) owner.set(el.id, sec.id);
+  }
+  // 上から下・左から右の順
+  const pos = (id: string) => { const b = R.boxOf(id); return b ? b.y * 10000 + b.x : 0; };
+  const byPos = (a: El, b: El) => pos(a.id) - pos(b.id);
+  const item = (el: El, depth: number) => {
+    const b = document.createElement("button");
+    b.className = "ol-item" + (S.sel.has(el.id) ? " on" : "");
+    b.style.paddingLeft = `${10 + depth * 16}px`;
+    b.innerHTML = `<span class="ol-icon">${TYPE_ICON[el.type] ?? "•"}</span><span class="ol-label"></span>`;
+    (b.querySelector(".ol-label") as HTMLElement).textContent = labelOf(el);
+    b.onclick = () => {
+      select([el.id]);
+      const bx = R.boxOf(el.id);
+      if (bx) animateView(viewFor(bx, 120, Math.max(S.view.z, 0.8)));
+      drawOutline();
+    };
+    p.appendChild(b);
+  };
+  for (const s of [...sections].sort(byPos)) {
+    item(s, 0);
+    for (const el of list.filter((e) => owner.get(e.id) === s.id).sort(byPos)) item(el, 1);
+  }
+  for (const el of list.filter((e) => e.type !== "container" && !owner.has(e.id)).sort(byPos)) item(el, 0);
+  if (!list.length) p.insertAdjacentHTML("beforeend", `<p class="ol-empty">要素がありません</p>`);
+}
+
+// ---------------- 書き出し ----------------
+
+async function cmdExport(format: ExportFormat) {
+  const ids = [...S.sel].filter((id) => R.boxOf(id));
+  const scope = ids.length ? new Set(ids) : null;
+  // 選択範囲は、矢印やステッカーなど付いているものも含める
+  if (scope) for (const e of R.visible()) if ((e.type === "arrow" && scope.has(e.from) && scope.has(e.to)) || (e.type === "sticker" && scope.has(e.on))) scope.add(e.id);
+  const boxes = (scope ? [...scope] : R.visible().map((e) => e.id)).map((id) => R.boxOf(id)).filter((b): b is Box => !!b);
+  const u = boxUnion(boxes);
+  if (!u) return toast("書き出すものがありません");
+  toast("書き出しています…");
+  const sel = new Set(S.sel);
+  S.sel.clear();
+  drawOverlay();
+  try {
+    const res = await exportWorld(world, u, format, scope, "#faf9f5");
+    const base = (S.board.title || "whiteboard").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80);
+    await io.saveBinary(`${base}.${res.ext}`, res.ext, res.data, res.base64, res.mime);
+  } catch (e) {
+    toast("書き出せませんでした: " + String((e as Error).message ?? e));
+  } finally {
+    S.sel = sel;
+    drawOverlay();
+  }
+}
+
+function exportMenu(anchor: HTMLElement) {
+  const what = S.sel.size ? "選択範囲" : "このページ";
+  openMenu(anchor, [
+    { label: `${what}を PNG に`, run: () => cmdExport("png") },
+    { label: `${what}を SVG に`, run: () => cmdExport("svg") },
+    { label: `${what}を PDF に`, run: () => cmdExport("pdf") },
+    "sep",
+    { label: "ボードを JSON で保存", key: "Ctrl+Shift+S", run: () => cmdSave(true) },
+  ]);
+}
+
+// ---------------- 自動バックアップ・最近使ったファイル ----------------
+
+let backupStamp = "";
+
+async function backupTick() {
+  if (!S.dirty) return;
+  const text = serializeBoard(S.board);
+  const stamp = String(text.length) + ":" + S.undo.length + ":" + S.board.els.size;
+  if (stamp === backupStamp) return;
+  backupStamp = stamp;
+  try {
+    await io.backupWrite(JSON.stringify({ path: S.path, title: S.board.title, at: Date.now(), text }));
+  } catch {}
+}
+setInterval(backupTick, 20_000);
+
+async function clearBackup() {
+  backupStamp = "";
+  try { await io.backupClear(); } catch {}
+}
+
+async function offerRestore() {
+  let raw: string | null = null;
+  try { raw = await io.backupRead(); } catch {}
+  if (!raw) return;
+  let b: any;
+  try { b = JSON.parse(raw); } catch { return; }
+  if (!b?.text) return;
+  const bar = $("#restore");
+  bar.hidden = false;
+  $("#restore-msg").textContent = `前回保存していない変更があります（${b.title ?? "無題"}、${new Date(b.at).toLocaleString()}）`;
+  $("#restore-yes").onclick = () => {
+    bar.hidden = true;
+    loadBoard(parseBoard(b.text), b.path ?? null);
+    S.dirty = true;
+    updateTitleBar();
+    toast("復元しました。保存するまでファイルは変わりません");
+  };
+  $("#restore-no").onclick = () => {
+    bar.hidden = true;
+    clearBackup();
+  };
+}
+
+function recentFiles(): { path: string; title: string; at: number }[] {
+  try { return JSON.parse(localStorage.getItem("wb.recent") ?? "[]"); } catch { return []; }
+}
+
+function addRecent(path: string | null) {
+  if (!path) return;
+  const list = recentFiles().filter((r) => r.path !== path);
+  list.unshift({ path, title: S.board.title, at: Date.now() });
+  try { localStorage.setItem("wb.recent", JSON.stringify(list.slice(0, 12))); } catch {}
+}
+
+async function openRecent(path: string) {
+  if (S.dirty && !(await io.askYesNo("保存していない変更を破棄して開きますか？"))) return;
+  try {
+    openText(await io.readText(path), path);
+  } catch (e) {
+    toast("開けませんでした: " + String(e));
+    try { localStorage.setItem("wb.recent", JSON.stringify(recentFiles().filter((r) => r.path !== path))); } catch {}
+  }
+}
+
+function recentMenu(anchor: HTMLElement) {
+  const list = recentFiles();
+  openMenu(anchor, list.length
+    ? list.map((r) => ({ label: `${r.title} — ${r.path.split(/[\\/]/).pop()}`, run: () => openRecent(r.path) }))
+    : [{ label: "まだありません", run: () => {}, disabled: true }]);
+}
+
+// ---------------- ショートカット一覧 ----------------
+
+const HELP: [string, [string, string][]][] = [
+  ["表示", [["Ctrl + ホイール / ピンチ", "拡大・縮小"], ["ホイール / Space+ドラッグ / H", "移動"], ["Ctrl + = / Ctrl + −", "拡大 / 縮小（段階）"], ["Shift + 1", "全体を表示"], ["Shift + 2", "選択範囲に合わせる"], ["Shift + 0", "100%"], ["Ctrl + F", "検索"], ["Ctrl + Shift + O", "要素一覧"]]],
+  ["ツール", [["V / H", "選択 / 手のひら"], ["N / R / O / D", "付箋 / ブロック / 楕円 / ひし形"], ["T / F / A", "テキスト / セクション / 矢印"], ["P / E / L", "ペン / 消しゴム / レーザー"]]],
+  ["編集", [["ダブルクリック / Enter", "文字を編集"], ["Ctrl + B / Ctrl + I", "太字 / 斜体（編集中）"], ["Ctrl + C / X / V / D", "コピー / 切り取り / 貼り付け / 複製"], ["Alt + ドラッグ", "複製しながら移動"], ["Ctrl を押しながらドラッグ", "吸着しない"], ["Shift + 回転", "15° ずつ"], ["Ctrl + 矢印キー", "隣にブロックを追加"], ["Ctrl + Alt + C / V", "書式のコピー / 貼り付け"], ["Ctrl + G / Ctrl + Shift + G", "グループ化 / 解除"], ["] / [", "最前面 / 最背面"], ["Alt + A / H / D", "左 / 中央 / 右揃え"], ["Alt + W / V / S", "上 / 中央 / 下揃え"], ["Alt + Shift + H / V", "横 / 縦に等間隔"], ["Ctrl + Z / Ctrl + Shift + Z", "元に戻す / やり直す"]]],
+  ["ファイル・発表", [["Ctrl + S / Ctrl + Shift + S", "保存 / 別名で保存"], ["Ctrl + O", "開く"], ["F5", "発表（セクションごと）"], ["← / → / Space", "前 / 次のスライド"], ["?", "この一覧"]]],
+];
+
+function toggleHelp(on: boolean) {
+  const h = $("#help");
+  h.hidden = !on;
+  if (on && !h.childElementCount) {
+    const box = document.createElement("div");
+    box.className = "help-box";
+    box.innerHTML = `<div class="help-head"><b>ショートカット</b><button>×</button></div>`;
+    (box.querySelector("button") as HTMLButtonElement).onclick = () => toggleHelp(false);
+    const cols = document.createElement("div");
+    cols.className = "help-cols";
+    for (const [title, rows] of HELP) {
+      const sec = document.createElement("section");
+      sec.innerHTML = `<h4>${escHtml(title)}</h4>` + rows.map(([k, v]) => `<div class="help-row"><kbd>${escHtml(k)}</kbd><span>${escHtml(v)}</span></div>`).join("");
+      cols.appendChild(sec);
+    }
+    box.appendChild(cols);
+    h.appendChild(box);
+    h.onclick = (e) => { if (e.target === h) toggleHelp(false); };
+  }
+}
+
+// ---------------- 発表（プレゼンモード） ----------------
+
+const P = { on: false, slides: [] as Box[], i: 0, laser: false };
+
+function startPresentation() {
+  const secs = R.visible().filter((e) => e.type === "container").map((e) => R.boxOf(e.id)).filter((b): b is Box => !!b);
+  // 上の行から、行の中は左から
+  secs.sort((a, b) => (Math.abs(a.y - b.y) < 60 ? a.x - b.x : a.y - b.y));
+  const all = boxUnion(pageBoxes());
+  if (!all) return toast("発表するものがありません");
+  P.slides = secs.length ? secs : [all];
+  P.i = 0;
+  P.on = true;
+  P.laser = false;
+  S.sel.clear();
+  togglePlay(true);
+  document.body.classList.add("presenting");
+  io.setFullscreen(true);
+  drawPresentBar();
+  setTimeout(() => showSlide(0), 120);
+}
+
+function stopPresentation() {
+  P.on = false;
+  P.laser = false;
+  clearLaser();
+  document.body.classList.remove("presenting");
+  io.setFullscreen(false);
+  $("#presentbar").hidden = true;
+  togglePlay(false);
+  setTimeout(() => fit(true), 120);
+}
+
+function showSlide(i: number) {
+  P.i = Math.max(0, Math.min(P.slides.length - 1, i));
+  animateView(viewFor(P.slides[P.i], 40, 4), 420);
+  drawPresentBar();
+}
+
+function drawPresentBar() {
+  const b = $("#presentbar");
+  b.hidden = !P.on;
+  if (!P.on) return;
+  $("#pb-count").textContent = `${P.i + 1} / ${P.slides.length}`;
+  $("#pb-laser").classList.toggle("on", P.laser);
+}
+
+function presentKey(e: KeyboardEvent) {
+  const k = e.key;
+  if (k === "Escape") { e.preventDefault(); return stopPresentation(); }
+  if (k === "ArrowRight" || k === "ArrowDown" || k === " " || k === "PageDown" || k === "Enter") { e.preventDefault(); return showSlide(P.i + 1); }
+  if (k === "ArrowLeft" || k === "ArrowUp" || k === "PageUp" || k === "Backspace") { e.preventDefault(); return showSlide(P.i - 1); }
+  if (k === "Home") return showSlide(0);
+  if (k === "End") return showSlide(P.slides.length - 1);
+  if (k.toLowerCase() === "l") return toggleLaserTool();
+}
+
+$("#pb-prev").onclick = () => showSlide(P.i - 1);
+$("#pb-next").onclick = () => showSlide(P.i + 1);
+$("#pb-laser").onclick = () => toggleLaserTool();
+$("#pb-exit").onclick = () => stopPresentation();
+
+// ---------------- HUD（ズームの操作部・ミニマップ）と上部ボタン ----------------
+
+$("#zoom-out").onclick = () => zoomStep(-1);
+$("#zoom-in").onclick = () => zoomStep(1);
+$("#zoom-pct").onclick = (e) => { e.stopPropagation(); zoomMenu($("#zoom-pct")); };
+$("#zoom-map").onclick = () => { settings.minimap = !settings.minimap; saveSettings(); };
+$("#minimap").addEventListener("pointerdown", (e) => {
+  e.stopPropagation();
+  drag = { kind: "minimap" };
+  ($("#minimap") as HTMLElement).setPointerCapture(e.pointerId);
+  minimapJump(e);
+});
+$("#minimap").addEventListener("pointermove", (e) => { if (drag?.kind === "minimap") minimapJump(e); });
+$("#minimap").addEventListener("pointerup", () => { if (drag?.kind === "minimap") drag = null; });
+$("#export-btn").onclick = (e) => { e.stopPropagation(); exportMenu($("#export-btn")); };
+$("#present-btn").onclick = () => startPresentation();
+$("#help-btn").onclick = () => toggleHelp(true);
+$("#recent-btn").hidden = !io.isTauri;
+$("#recent-btn").onclick = (e) => { e.stopPropagation(); recentMenu($("#recent-btn")); };
+saveSettings();
+
 // ---------------- AI エージェント ----------------
 
 const host: AgentHost = {
@@ -1561,11 +3008,7 @@ const host: AgentHost = {
   page: () => S.page,
   setPage(p) {
     if (p === S.page || !S.board.pages.some((x) => x.id === p && !x.gone)) return;
-    S.page = p;
-    S.sel.clear();
-    R.live.clear();
-    renderAll();
-    fit();
+    gotoPage(p);
   },
   selection: () => [...S.sel],
   editingId: () => editingId,
@@ -1599,8 +3042,8 @@ const host: AgentHost = {
   focus(box, sel) {
     const r = viewport.getBoundingClientRect();
     const zf = Math.min((r.width - 120) / Math.max(box.w, 1), (r.height - 120) / Math.max(box.h, 1));
-    if (zf < S.view.z) S.view.z = Math.max(0.05, zf);
-    centerOn(box);
+    const z = Math.max(ZMIN, Math.min(S.view.z, zf));
+    animateView({ z, x: r.width / 2 - (box.x + box.w / 2) * z, y: r.height / 2 - (box.y + box.h / 2) * z });
     if (sel) select(sel);
   },
   drawClaims: () => drawOverlay(),
@@ -1781,6 +3224,7 @@ io.onCloseRequested(() => S.dirty);
 (async () => {
   renderAll();
   fit();
+  offerRestore();
   const p = await io.initialFile();
   if (p) {
     try {
@@ -1792,4 +3236,4 @@ io.onCloseRequested(() => S.dirty);
     openText(sampleText, null);
   }
 })();
-if (import.meta.env.DEV || new URLSearchParams(location.search).has("debug")) (window as any).__S = S;
+if (import.meta.env.DEV || new URLSearchParams(location.search).has("debug")) Object.assign(window as any, { __S: S, __wb: { backupTick, offerRestore, settings, P, exportWorld, world, R } });

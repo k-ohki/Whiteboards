@@ -189,7 +189,7 @@ button,.btn,[role=button]{display:inline-flex;align-items:center;justify-content
 input,select,textarea{display:block;width:100%;border:2px solid var(--pen);border-radius:8px;padding:6px 10px;background:transparent;font:inherit;color:inherit;min-height:34px}
 input[type=checkbox],input[type=radio]{display:inline-block;width:16px;height:16px;min-height:0;padding:0}
 textarea{min-height:70px}
-img,picture,video,canvas,svg,figure{display:block;border:2px solid var(--pen);border-radius:6px;min-height:60px;width:100%;
+img,picture,video,canvas,svg,figure,.wb-img{display:block;border:2px solid var(--pen);border-radius:6px;min-height:60px;width:100%;
  background:linear-gradient(to top right,transparent calc(50% - 1px),var(--pen) 50%,transparent calc(50% + 1px)),linear-gradient(to bottom right,transparent calc(50% - 1px),var(--pen) 50%,transparent calc(50% + 1px))}
 img{object-position:-9999px}
 nav{display:flex;gap:16px;border-bottom:2px solid var(--pen);padding-bottom:6px;margin-bottom:8px}
@@ -205,11 +205,25 @@ table{border-collapse:collapse;width:100%}td,th{border:2px solid var(--pen);padd
 header,footer,section,aside,article,div{min-width:0}
 `;
 
-export function sketchSrcdoc(html: string, style: string | undefined, nonce: string): string {
-  const csp = `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'nonce-${nonce}'`;
-  // 高さを親に知らせる（このスクリプト以外は CSP で動かない）
-  const script = `<script nonce="${nonce}">(function(){function s(){var m=document.querySelector('main')||document.body;var h=Math.ceil(m.getBoundingClientRect().bottom+2);parent.postMessage({__wb:1,t:'size',h:h},'*')}addEventListener('load',s);new ResizeObserver(s).observe(document.documentElement);setTimeout(s,50)})()</script>`;
-  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>${sketchCss(html, style)}</style></head><body>${html}${script}</body></html>`;
+/** 画像・動画は中身を読み込まない「× の箱」に置き換える（読み込み失敗で書き出しが止まらないように） */
+function placeholderMedia(html: string): string {
+  if (typeof DOMParser === "undefined") return html;
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
+  for (const m of [...doc.body.querySelectorAll("img, video, picture, canvas, iframe, object, embed")]) {
+    const d = doc.createElement("div");
+    d.className = ("wb-img " + (m.getAttribute("class") ?? "")).trim();
+    const st = m.getAttribute("style");
+    if (st) d.setAttribute("style", st);
+    m.replaceWith(d);
+  }
+  return doc.body.innerHTML;
+}
+
+export function sketchSrcdoc(html: string, style: string | undefined): string {
+  html = placeholderMedia(html);
+  // スクリプトは CSP でも sandbox でも止める。高さは親が contentDocument から測る
+  const csp = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'";
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>${sketchCss(html, style)}</style></head><body>${html}</body></html>`;
 }
 
 export function mainTitle(html: string): string {

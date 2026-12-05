@@ -2,7 +2,7 @@
 // （埋め込み iframe が再読み込みされないように）。
 
 import { Board, El, pageOf, resolveSrc, Pt } from "./model";
-import { Box, shapePath, textInset, routeArrow, asSide, End, midOfPolyline, smoothPath } from "./geometry";
+import { Box, shapePath, textInset, routeArrow, asSide, End, midOfPolyline, smoothPath, aabbRotated } from "./geometry";
 import { fillColor, sectionFill, inkColor, textSize, readableOn, HEX, FILLS } from "./theme";
 import { renderRich, esc, htmlTitle } from "./markdown";
 import { sketchSrcdoc, mainTitle } from "./sketch";
@@ -28,7 +28,8 @@ export interface RenderHooks {
 
 export class Renderer {
   nodes = new Map<string, Node>();
-  boxes = new Map<string, Box>();
+  boxes = new Map<string, Box>(); // 回転を含めた外接箱（矢印の経路・選択範囲用）
+  raw = new Map<string, Box>(); // 回転前の箱
   sketchH = new Map<string, number>();
   arrowPts = new Map<string, Pt[]>();
   live = new Set<string>(); // 操作中の埋め込み
@@ -43,6 +44,7 @@ export class Renderer {
     for (const n of this.nodes.values()) n.dom.remove();
     this.nodes.clear();
     this.boxes.clear();
+    this.raw.clear();
     this.sketchH.clear();
     this.arrowPts.clear();
     this.live.clear();
@@ -90,11 +92,14 @@ export class Renderer {
     }
     // 4. 寸法を測る
     this.boxes.clear();
+    this.raw.clear();
     for (const el of list) {
       if (el.type === "arrow") continue;
       const n = this.nodes.get(el.id);
       if (!n) continue;
-      this.boxes.set(el.id, this.measure(el, n));
+      const rb = this.measure(el, n);
+      this.raw.set(el.id, rb);
+      this.boxes.set(el.id, aabbRotated(rb, rotationOf(el)));
     }
     // 5. 矢印の経路
     this.arrowPts.clear();
@@ -138,6 +143,19 @@ export class Renderer {
       n.sig = sig;
       this.build(b, el, n);
     }
+    const rot = rotationOf(el);
+    if (rot) {
+      st.transform = `rotate(${rot}deg)`;
+      if (el.type === "stroke") {
+        const ds = n.dom.dataset;
+        st.transformOrigin = `${Number(ds.bx) + Number(ds.bw) / 2}px ${Number(ds.by) + Number(ds.bh) / 2}px`;
+      } else st.transformOrigin = "50% 50%";
+    } else if (st.transform) st.transform = "";
+  }
+
+  /** 回転前の箱 */
+  rawBox(id: string): Box | null {
+    return this.raw.get(id) ?? null;
   }
 
   private build(b: Board, el: El, n: Node) {
@@ -240,9 +258,15 @@ export class Renderer {
             n.frameSig = frameSig;
             const f = document.createElement("iframe");
             f.className = "sketch-frame";
-            f.setAttribute("sandbox", "allow-scripts");
+            // スクリプトは動かさず、同一オリジンにする（高さを測れて、書き出しにも写る）
+            f.setAttribute("sandbox", "allow-same-origin");
             f.setAttribute("tabindex", "-1");
-            f.srcdoc = sketchSrcdoc(el.sketch, el.style, nonce());
+            f.srcdoc = sketchSrcdoc(el.sketch, el.style);
+            const id = el.id;
+            f.addEventListener("load", () => {
+              this.measureSketch(id, f);
+              setTimeout(() => this.measureSketch(id, f), 300);
+            });
             n.iframe = f;
           }
           d.querySelectorAll(":scope > :not(.sketch-title):not(iframe):not(.shield)").forEach((c) => c.remove());
@@ -495,6 +519,21 @@ export class Renderer {
     }
   }
 
+  private measureSketch(id: string, f: HTMLIFrameElement) {
+    const doc = f.contentDocument;
+    if (!doc) return;
+    const m = doc.querySelector("main") ?? doc.body;
+    if (!m) return;
+    const h = Math.max(40, Math.min(4000, Math.ceil(m.getBoundingClientRect().bottom + 2)));
+    if (Math.abs((this.sketchH.get(id) ?? 0) - h) > 1) {
+      this.sketchH.set(id, h);
+      const n = this.nodes.get(id);
+      if (n) n.dom.style.height = `${h}px`;
+      this.render();
+      document.dispatchEvent(new CustomEvent("wb:layout"));
+    }
+  }
+
   /** 埋め込みに保存内容を送り直す（元に戻すなどで state が変わったとき） */
   pushState(id: string, state: unknown) {
     let v: unknown = null;
@@ -580,8 +619,9 @@ function r1(n: number) {
 function hasPlace(el: El) {
   return Number.isFinite(Number(el.x)) && Number.isFinite(Number(el.y)) && el.x !== undefined;
 }
-function nonce() {
-  return Math.random().toString(36).slice(2, 12);
+export function rotationOf(el: El): number {
+  const r = Number(el.rotation);
+  return Number.isFinite(r) ? r : 0;
 }
 function parseNum(s: string): number | null {
   const m = /-?\d[\d,]*(\.\d+)?/.exec(s.replace(/\s/g, ""));

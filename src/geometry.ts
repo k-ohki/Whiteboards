@@ -356,3 +356,28 @@ export function intersects(a: Box, b: Box): boolean {
 export function contains(outer: Box, inner: Box): boolean {
   return inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w && inner.y + inner.h <= outer.y + outer.h;
 }
+
+// ---------- 回転 ----------
+
+export function rotatePt(p: Pt, c: Pt, deg: number): Pt {
+  if (!deg) return p;
+  const a = (deg * Math.PI) / 180, cs = Math.cos(a), sn = Math.sin(a);
+  const dx = p[0] - c[0], dy = p[1] - c[1];
+  return [c[0] + dx * cs - dy * sn, c[1] + dx * sn + dy * cs];
+}
+
+/** 回転した箱を囲む軸平行の箱 */
+export function aabbRotated(b: Box, deg: number): Box {
+  if (!deg) return b;
+  const c = center(b);
+  const pts = [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]].map((p) => rotatePt(p as Pt, c, deg));
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+
+export function normDeg(d: number): number {
+  let r = ((d % 360) + 360) % 360;
+  if (r > 180) r -= 360;
+  return Math.round(r * 10) / 10;
+}
