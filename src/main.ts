@@ -2644,7 +2644,7 @@ function ftaProps(el: El, root: El, btn: (label: string, title: string, fn: () =
     }
   } else if (el.id !== rid) {
     addLabel("事象");
-    btn("基本", "基本事象（楕円）", () => setFta("t", undefined), f.t !== "undev");
+    btn("基本", "基本事象（角丸四角）", () => setFta("t", undefined), f.t !== "undev");
     btn("未展開", "未展開事象（ひし形）", () => setFta("t", "undev"), f.t === "undev");
     addLabel("p");
     const inp = document.createElement("input");
@@ -2672,6 +2672,8 @@ function ftaProps(el: El, root: El, btn: (label: string, title: string, fn: () =
     void navigator.clipboard?.writeText(DG.outlineOf(S.board, rid)).then(() => toast("アウトラインをコピーしました"), () => toast("コピーできませんでした"));
   });
   const o = DG.optsOf(root);
+  btn("↓", "上から下へ（頂上事象が上）", () => commit(() => { root.diagram = { ...root.diagram, dir: "down" }; }), o.dir !== "right");
+  btn("→", "左から右へ（頂上事象が左）", () => commit(() => { root.diagram = { ...root.diagram, dir: "right" }; }), o.dir === "right");
   btn(o.auto === false ? "自動 OFF" : "自動", "自動レイアウトのオン・オフ", () => commit(() => { root.diagram = { ...root.diagram, auto: o.auto === false }; }), o.auto !== false);
   btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
   sep();

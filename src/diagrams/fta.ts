@@ -2,7 +2,8 @@
 //
 // 上から下へ広がる木。ノードは事象、子を持つ事象の下にゲート（AND / OR …）を置き、ゲートから子へ線を引く。
 // - 頂上事象（ルート）・中間事象（子を持つ）: 長方形
-// - 基本事象（子のない葉）: 楕円。未展開事象: ひし形
+// - 基本事象（子のない葉）: 角丸四角（文字に合わせて無駄なく囲む）。未展開事象: ひし形
+// 向き: diagram.dir が "right" なら左から右へ（頂上事象が左）、それ以外は上から下へ
 // ノードの拡張フィールド fta: {t?: "basic" | "undev", gate?: "or" | "and" | "xor" | "inhibit" | "pand" | "kofn", k?: number, p?: number, r?: 役割}
 // ゲート・線・確率の表示はすべて生成要素（dg.gen）。Claude の Whiteboard では普通の画像・ペン線・テキストとして見える。
 // 確率は基本事象の p から、事象が互いに独立とみなして計算する。
@@ -10,7 +11,7 @@
 import type { El } from "../model";
 import type { Box } from "../geometry";
 import type { DiagramKind, DNode, GenSpec, LayoutResult } from "./types";
-import { fitShape } from "./measure";
+import { fitShape, wrapText } from "./measure";
 
 export type Gate = "or" | "and" | "xor" | "inhibit" | "pand" | "kofn";
 export const GATES: { id: Gate; label: string; title: string }[] = [
@@ -24,11 +25,10 @@ export const GATES: { id: Gate; label: string; title: string }[] = [
 
 type Role = "top" | "event" | "basic" | "undev";
 
-const GATE_W = 40, GATE_H = 46;
 const G_EV = 16; // 事象の下端 → ゲートの上端
 const G_BUS = 22; // ゲートの下端 → 横線
 const G_CHILD = 20; // 横線 → 子の上端
-const HGAP = 28; // 隣の部分木との間
+const HGAP = 20; // 隣の部分木との間
 const INK = "#26251f";
 
 const isObj = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -51,7 +51,7 @@ function roleOf(n: DNode): Role {
 const STYLE: Record<Role, Partial<El>> = {
   top: { kind: "rect", color: "peach", hollow: undefined, stroke: undefined },
   event: { kind: "rect", color: "yellow", hollow: undefined, stroke: undefined },
-  basic: { kind: "ellipse", color: "blue", hollow: undefined, stroke: undefined },
+  basic: { kind: "rounded", color: "blue", hollow: undefined, stroke: undefined },
   undev: { kind: "diamond", color: "white", hollow: undefined, stroke: undefined },
 };
 
@@ -60,7 +60,7 @@ const STYLE: Record<Role, Partial<El>> = {
 const P_OR = "M4 44 Q20 35 36 44 Q36 17 20 2 Q4 17 4 44 Z";
 const P_AND = "M4 44 L4 22 A16 19 0 0 1 36 22 L36 44 Z";
 
-export function gateSvg(g: Gate, k?: number, n?: number): string {
+export function gateSvg(g: Gate, k?: number, n?: number, horizontal = false): string {
   const s = `fill='white' stroke='${INK}' stroke-width='2' stroke-linejoin='round'`;
   let body: string;
   switch (g) {
@@ -68,10 +68,14 @@ export function gateSvg(g: Gate, k?: number, n?: number): string {
     case "pand": body = `<path d='${P_AND}' ${s}/><path d='M12 40 L20 26 L28 40 Z' fill='none' stroke='${INK}' stroke-width='1.6'/>`; break;
     case "xor": body = `<path d='M4 40 Q20 31 36 40 Q36 15 20 2 Q4 15 4 40 Z' ${s}/><path d='M4 45 Q20 36 36 45' fill='none' stroke='${INK}' stroke-width='2'/>`; break;
     case "inhibit": body = `<path d='M20 2 L37 12 L37 34 L20 44 L3 34 L3 12 Z' ${s}/>`; break;
-    case "kofn": body = `<path d='${P_OR}' ${s}/><text x='20' y='35' font-family='sans-serif' font-size='10' font-weight='600' text-anchor='middle' fill='${INK}'>${k ?? 2}/${n ?? 3}</text>`; break;
+    case "kofn": body = `<path d='${P_OR}' ${s}/>`; break;
     default: body = `<path d='${P_OR}' ${s}/>`;
   }
-  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 46' width='40' height='46'>${body}</svg>`;
+  // 横向きでは出力（上）を左へ向ける。k/n の文字は回さない
+  const label = (x: number, y: number) => g === "kofn" ? `<text x='${x}' y='${y}' font-family='sans-serif' font-size='10' font-weight='600' text-anchor='middle' fill='${INK}'>${k ?? 2}/${n ?? 3}</text>` : "";
+  const svg = horizontal
+    ? `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 46 40' width='46' height='40'><g transform='translate(0 40) rotate(-90)'>${body}</g>${label(29, 24)}</svg>`
+    : `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 46' width='40' height='46'>${body}${label(20, 35)}</svg>`;
   return "data:image/svg+xml," + svg.replace(/%/g, "%25").replace(/#/g, "%23").replace(/</g, "%3C").replace(/>/g, "%3E").replace(/"/g, "'");
 }
 
@@ -181,17 +185,26 @@ export function cutSets(root: DNode): { sets: string[][]; truncated: boolean } {
 }
 
 // ---------------- 配置 ----------------
+//
+// 主軸 = 深さの向き（上→下、または左→右）、交差軸 = 兄弟が並ぶ向き。
+// 1. 主軸: 深さごとに位置をそろえる（行 / 列）。事象の後ろにゲート、その後ろに子。
+// 2. 交差軸: 部分木を「占める矩形の集まり」で表し、隣の部分木とは主軸で重なる所だけ離す（輪郭で詰める）。
+//    浅い部分木は、深い隣の部分木の空いた所まで寄る。
+
+type Rect = { m0: number; m1: number; c0: number; c1: number }; // c は自分の中心から
+
+const LABEL_H = 16; // p = … / Q = … の行の高さ
+const GATE_LEN = 46; // ゲートの主軸方向の長さ
+const GATE_WID = 40; // ゲートの交差軸方向の幅
 
 function walk(n: DNode, fn: (n: DNode) => void) {
   fn(n);
   for (const c of n.children) walk(c, fn);
 }
 
-/** 部分木の幅（th に入れる） */
-function measure(n: DNode) {
-  for (const c of n.children) measure(c);
-  const block = n.children.reduce((s, c) => s + c.th, 0) + HGAP * Math.max(0, n.children.length - 1);
-  n.th = Math.max(n.w, block);
+function hasP(n: DNode) {
+  const p = ftaOf(n.el).p;
+  return p !== undefined && Number.isFinite(Number(p));
 }
 
 function stroke(pts: [number, number][], width = 2): Omit<El, "id"> {
@@ -200,72 +213,140 @@ function stroke(pts: [number, number][], width = 2): Omit<El, "id"> {
   return { type: "stroke", x: r(x), y: r(y), points: pts.flatMap((p) => [r(p[0] - x), r(p[1] - y)]), color: "ink", width };
 }
 
+const shiftC = (rs: Rect[], dc: number): Rect[] => rs.map((r) => ({ ...r, c0: r.c0 + dc, c1: r.c1 + dc }));
+
+/** right を left の後ろ（交差軸の正の向き）に置くときの、最小のずらし量 */
+function separation(left: Rect[], right: Rect[], gap: number): number | null {
+  let need: number | null = null;
+  for (const a of left) for (const b of right) {
+    if (a.m0 >= b.m1 || b.m0 >= a.m1) continue;
+    const d = a.c1 + gap - b.c0;
+    if (need === null || d > need) need = d;
+  }
+  return need;
+}
+
+function qText(n: DNode): string | null {
+  const q = probability(n);
+  return q === null ? null : `Q = ${fmtP(q)}`;
+}
+
+const LABEL_STYLE = { type: "text", size: "small", color: "#6b6960", textAlign: "center" } as const;
+
 export const fta: DiagramKind = {
   id: "fta",
   label: "故障の木（FTA）",
-  defaults: { auto: true },
+  defaults: { dir: "down", auto: true },
 
   size(n) {
     const role = roleOf(n);
-    if (role === "basic" || role === "undev") {
-      const f = fitShape(n.el.text ?? "", n.el.size, 120, { w: 40, h: 24 });
-      const k = role === "basic" ? 1.42 : 1.9;
-      return { w: Math.ceil(Math.max(role === "basic" ? 104 : 120, f.w * k)), h: Math.ceil(Math.max(role === "basic" ? 64 : 76, f.h * k)) };
+    const text = n.el.text ?? "";
+    if (role === "basic") return fitShape(text, n.el.size, 132, { w: 88, h: 40 });
+    if (role === "undev") {
+      const f = fitShape(text, n.el.size, 104, { w: 40, h: 24 });
+      return { w: Math.ceil(Math.max(104, f.w * 1.6)), h: Math.ceil(Math.max(60, f.h * 1.6)) };
     }
-    return fitShape(n.el.text ?? "", n.el.size, role === "top" ? 240 : 200, { w: role === "top" ? 150 : 120, h: 52 });
+    return fitShape(text, n.el.size, role === "top" ? 200 : 148, { w: role === "top" ? 140 : 100, h: 44 });
   },
 
-  layout(root): LayoutResult {
-    measure(root);
-    // 深さごとに行をそろえる
-    const rowH: number[] = [];
-    walk(root, (n) => { rowH[n.depth] = Math.max(rowH[n.depth] ?? 0, n.h); });
-    const rowY: number[] = [root.y];
-    for (let d = 1; d < rowH.length; d++) rowY[d] = rowY[d - 1] + rowH[d - 1] + G_EV + GATE_H + G_BUS + G_CHILD;
-    const place = (n: DNode, left: number) => {
-      const cx = left + n.th / 2;
-      n.x = Math.round(cx - n.w / 2);
-      n.y = Math.round(rowY[n.depth]);
-      const block = n.children.reduce((s, c) => s + c.th, 0) + HGAP * Math.max(0, n.children.length - 1);
-      let x = left + (n.th - block) / 2;
-      for (const c of n.children) {
-        place(c, x);
-        x += c.th + HGAP;
-      }
+  layout(root, opts): LayoutResult {
+    const H = opts.dir === "right"; // 横向き（左→右）
+    const M = (n: DNode) => (H ? n.w : n.h); // 箱の主軸方向の大きさ
+    const C = (n: DNode) => (H ? n.h : n.w); // 箱の交差軸方向の大きさ
+    // 確率の表示: 縦向きは基本事象の下（主軸）、横向きは事象の下（交差軸）。縦向きの Q はゲートの右
+    const labelM = (n: DNode) => (!H && !n.children.length && hasP(n) ? LABEL_H : 0);
+    const labelC = (n: DNode) => (H && (n.children.length ? qText(n) : hasP(n)) ? LABEL_H : 0);
+
+    // 1. 主軸: 深さごとの開始位置
+    const span: number[] = [];
+    walk(root, (n) => { span[n.depth] = Math.max(span[n.depth] ?? 0, M(n) + labelM(n)); });
+    const start: number[] = [H ? root.x : root.y];
+    for (let d = 1; d < span.length; d++) start[d] = start[d - 1] + span[d - 1] + G_EV + GATE_LEN + G_BUS + G_CHILD;
+    const gateAt = (n: DNode) => start[n.depth] + span[n.depth] + G_EV;
+
+    // 2. 交差軸: 部分木ごとに占める所と子の位置
+    const off = new Map<string, number[]>();
+    const build = (n: DNode): Rect[] => {
+      const ms = start[n.depth];
+      const own: Rect[] = [{ m0: ms, m1: ms + M(n) + labelM(n), c0: -C(n) / 2, c1: C(n) / 2 + labelC(n) }];
+      if (!n.children.length) { off.set(n.id, []); return own; }
+      const gm = gateAt(n);
+      const q = !H ? qText(n) : null;
+      const qw = q ? wrapText(q, 14, 999).width + 10 : 0;
+      own.push({ m0: ms + M(n), m1: gm + GATE_LEN, c0: -GATE_WID / 2, c1: GATE_WID / 2 + qw });
+      const subs = n.children.map(build);
+      let acc: Rect[] = [];
+      const o: number[] = [];
+      n.children.forEach((c, i) => {
+        let dc = 0;
+        if (i > 0) {
+          const prev = n.children[i - 1];
+          const gap = H ? HGAP - 6 : HGAP;
+          const need = separation(acc, subs[i], gap);
+          dc = Math.max(need ?? -Infinity, o[i - 1] + (C(prev) + C(c)) / 2 + gap);
+        }
+        o.push(dc);
+        acc = acc.concat(shiftC(subs[i], dc));
+      });
+      const mid = (o[0] + o[o.length - 1]) / 2;
+      const oo = o.map((x) => x - mid);
+      off.set(n.id, oo);
+      own.push({ m0: gm + GATE_LEN, m1: start[n.depth + 1], c0: Math.min(...oo, 0) - 1, c1: Math.max(...oo, 0) + 1 });
+      return own.concat(shiftC(acc, -mid));
     };
-    const rcx = root.x + root.w / 2;
-    place(root, rcx - root.th / 2);
+    build(root);
+
+    // 3. 絶対位置（ルートの開始位置と交差軸の中心は動かさない）
+    const centerC = new Map<string, number>();
+    const place = (n: DNode, cc: number) => {
+      centerC.set(n.id, cc);
+      const ms = start[n.depth];
+      if (H) { n.x = Math.round(ms); n.y = Math.round(cc - n.h / 2); }
+      else { n.x = Math.round(cc - n.w / 2); n.y = Math.round(ms); }
+      const o = off.get(n.id)!;
+      n.children.forEach((c, i) => place(c, cc + o[i]));
+    };
+    place(root, H ? root.y + root.h / 2 : root.x + root.w / 2);
 
     const boxes = new Map<string, Box>();
     const patch = new Map<string, Partial<El>>();
     const gen: GenSpec[] = [];
     walk(root, (n) => {
       boxes.set(n.id, { x: n.x, y: n.y, w: n.w, h: n.h });
-      // 役割（事象の種類）が変わったら形と色を合わせる。人が変えた色は、役割が変わるまで残す
+      // 役割（事象の種類）が変わったら形と色を合わせる。人が変えた色は、役割が変わるまで残す。形は役割で決まる
       const role = roleOf(n);
       const f = ftaOf(n.el);
       if (f.r !== role) patch.set(n.id, { ...STYLE[role], fta: { ...f, r: role } });
+      else if (n.el.kind !== STYLE[role].kind) patch.set(n.id, { kind: STYLE[role].kind });
 
-      const cx = n.x + n.w / 2;
+      const label = (text: string) => gen.push({ key: `${n.children.length ? "q" : "p"}:${n.id}`, el: { ...LABEL_STYLE, x: n.x - 10, y: n.y + n.h + 1, wrap: n.w + 20, text } });
       if (!n.children.length) {
-        if (f.p !== undefined && Number.isFinite(Number(f.p))) {
-          gen.push({ key: `p:${n.id}`, el: { type: "text", x: n.x - 20, y: n.y + n.h + 2, wrap: n.w + 40, textAlign: "center", size: "small", color: "#6b6960", text: `p = ${fmtP(Number(f.p))}` } });
-        }
+        if (hasP(n)) label(`p = ${fmtP(Number(f.p))}`);
         return;
       }
-      const gy = rowY[n.depth] + rowH[n.depth] + G_EV;
-      const bus = gy + GATE_H + G_BUS;
-      const g = gateOf(n.el);
-      gen.push({ key: `i:${n.id}`, el: stroke([[cx, n.y + n.h], [cx, gy + 4]]) });
-      gen.push({ key: `g:${n.id}`, el: { type: "image", x: Math.round(cx - GATE_W / 2), y: Math.round(gy), w: GATE_W, h: GATE_H, src: gateSvg(g, kOf(n.el, n.children.length), n.children.length) } });
+      const gm = gateAt(n);
+      const bus = gm + GATE_LEN + G_BUS;
+      const cc = centerC.get(n.id)!;
+      const kids = n.children.map((c) => centerC.get(c.id)!);
+      const lo = Math.min(...kids, cc), hi = Math.max(...kids, cc);
+      const src = gateSvg(gateOf(n.el), kOf(n.el, n.children.length), n.children.length, H);
       // 線は 2 点ずつのペン線にする（3 点以上は滑らかな曲線になるため）
-      const xs = n.children.map((c) => c.x + c.w / 2);
-      gen.push({ key: `o:${n.id}`, el: stroke([[cx, gy + GATE_H - 3], [cx, bus]]) });
-      if (Math.max(...xs, cx) - Math.min(...xs, cx) > 0.5) gen.push({ key: `b:${n.id}`, el: stroke([[Math.min(...xs, cx), bus], [Math.max(...xs, cx), bus]]) });
-      n.children.forEach((c, i) => gen.push({ key: c.id, el: stroke([[xs[i], bus], [xs[i], c.y]]) }));
-      const q = probability(n);
-      if (q !== null) {
-        gen.push({ key: `q:${n.id}`, el: { type: "text", x: Math.round(cx + GATE_W / 2 + 6), y: Math.round(gy + 14), size: "small", color: "#6b6960", text: `Q = ${fmtP(q)}` } });
+      if (H) {
+        gen.push({ key: `i:${n.id}`, el: stroke([[n.x + n.w, cc], [gm + 4, cc]]) });
+        gen.push({ key: `g:${n.id}`, el: { type: "image", x: Math.round(gm), y: Math.round(cc - GATE_WID / 2), w: GATE_LEN, h: GATE_WID, src } });
+        gen.push({ key: `o:${n.id}`, el: stroke([[gm + GATE_LEN - 3, cc], [bus, cc]]) });
+        if (hi - lo > 0.5) gen.push({ key: `b:${n.id}`, el: stroke([[bus, lo], [bus, hi]]) });
+        n.children.forEach((c, i) => gen.push({ key: c.id, el: stroke([[bus, kids[i]], [c.x, kids[i]]]) }));
+        const q = qText(n);
+        if (q) label(q);
+      } else {
+        gen.push({ key: `i:${n.id}`, el: stroke([[cc, n.y + n.h], [cc, gm + 4]]) });
+        gen.push({ key: `g:${n.id}`, el: { type: "image", x: Math.round(cc - GATE_WID / 2), y: Math.round(gm), w: GATE_WID, h: GATE_LEN, src } });
+        gen.push({ key: `o:${n.id}`, el: stroke([[cc, gm + GATE_LEN - 3], [cc, bus]]) });
+        if (hi - lo > 0.5) gen.push({ key: `b:${n.id}`, el: stroke([[lo, bus], [hi, bus]]) });
+        n.children.forEach((c, i) => gen.push({ key: c.id, el: stroke([[kids[i], bus], [kids[i], c.y]]) }));
+        const q = qText(n);
+        if (q) gen.push({ key: `q:${n.id}`, el: { type: "text", x: Math.round(cc + GATE_WID / 2 + 4), y: Math.round(gm + 14), size: "small", color: "#6b6960", text: q } });
       }
     });
     return { boxes, gen, patch };
