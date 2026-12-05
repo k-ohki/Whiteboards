@@ -105,3 +105,64 @@ export function fileToDataUrl(f: Blob): Promise<string> {
     r.readAsDataURL(f);
   });
 }
+
+// ---------- 書き出し・バックアップ・全画面 ----------
+
+/** バイナリ（base64）かテキストを保存する。Tauri は保存ダイアログ、ブラウザはダウンロード */
+export async function saveBinary(name: string, ext: string, data: string, base64: boolean, mime: string) {
+  if (isTauri) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const p = await save({ defaultPath: name, filters: [{ name: ext.toUpperCase(), extensions: [ext] }] });
+    if (typeof p !== "string") return;
+    if (base64) await invoke("write_base64", { path: p, data });
+    else await invoke("write_text", { path: p, contents: data });
+    return;
+  }
+  const blob = base64 ? new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type: mime }) : new Blob([data], { type: mime });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// ブラウザ版のバックアップは IndexedDB に置く（localStorage では足りないことがある）
+function idb(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("whiteboard-player", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("kv");
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbDo<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await idb();
+  return new Promise((res, rej) => {
+    const req = fn(db.transaction("kv", mode).objectStore("kv"));
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+
+export async function backupWrite(text: string) {
+  if (isTauri) await invoke("backup_write", { contents: text });
+  else await idbDo("readwrite", (s) => s.put(text, "backup"));
+}
+export async function backupRead(): Promise<string | null> {
+  if (isTauri) return invoke<string | null>("backup_read");
+  return ((await idbDo("readonly", (s) => s.get("backup"))) as string | undefined) ?? null;
+}
+export async function backupClear() {
+  if (isTauri) await invoke("backup_clear");
+  else await idbDo("readwrite", (s) => s.delete("backup"));
+}
+
+export async function setFullscreen(on: boolean) {
+  try {
+    if (isTauri) {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().setFullscreen(on);
+    } else if (on && !document.fullscreenElement) await document.documentElement.requestFullscreen();
+    else if (!on && document.fullscreenElement) await document.exitFullscreen();
+  } catch {}
+}

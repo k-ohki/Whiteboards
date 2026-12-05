@@ -30,11 +30,15 @@ PAGES_BASE=/Whiteboards/ pnpm build   # Pages 用（CI が自動で設定）
 
 ```
 src/
-  main.ts          エディタ本体（状態 S、ポインタ・キー操作、履歴、ツールバー、プロパティ、ページ、AI パネル、AgentHost の実装）
+  main.ts          エディタ本体（状態 S、ポインタ・キー操作、履歴、ツールバー、プロパティ、ページ、AI パネル、AgentHost の実装、
+                   ズーム・ミニマップ・表示の記憶、回転・グループ操作、接続点・クイック追加、メニュー、検索、要素一覧、書き出し、バックアップ、発表）
+  snap.ts          スマートガイド（端・中心・等間隔）とグリッドへの吸着の計算
+  export.ts        PNG / SVG / PDF の書き出し（html-to-image で #world を画像にする、PDF は jspdf）
   model.ts         Board 型、ファイルの読み書き（parseBoard / serializeBoard）、snapshot / restore
   render.ts        Renderer: 要素ごとに DOM ノードを持ち、変わった所だけ作り直す。iframe は作り直さない（再読み込みで状態が消えるため）
   geometry.ts      図形の輪郭（13 種類）、矢印の経路（自動の直角経路・bends）、ペン線の平滑化
-  sketch.ts        画面スケッチ（image.sketch）。Tailwind のよく使うクラスをその場で CSS にする。sandbox iframe と nonce 付き CSP
+  sketch.ts        画面スケッチ（image.sketch）。Tailwind のよく使うクラスをその場で CSS にする。
+                   iframe は sandbox="allow-same-origin"（スクリプトなし）＋ script-src 'none'。親が高さを測れ、書き出しにも写る
   embed.ts         html 埋め込み。appifactEmbed（load/save/onLoad/read/onRead/change/show）を postMessage で再現。ネットワークなしの CSP
   markdown.ts      text のインライン記法（**太字** *斜体* `code` [link](url)、行頭の - と 1.）
   theme.ts         名前付きの色と文字サイズ
@@ -74,6 +78,13 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
 
 ## 実装上の注意
 
+- 回転は要素の `rotation`（度）。このアプリの拡張なので、Claude 側では無視される。`R.rawBox` が回転前の箱、`R.boxOf` が回転後の外接箱（矢印の経路・選択範囲・吸着に使う）。回転した要素のリサイズは、ローカル座標で計算し、反対側の角が動かないようにずらす（`doResize`）。
+- 場所のない投票ステッカー（`face: true`、x なし）に x を付けてはいけない（付けると画面の隅に出てしまう）。要素を動かす処理は `typeof el.x === "number"` で確かめる。
+- 選択中の 1 要素には、接続点を出さない（リサイズの持ち手と重なるため）。
+- `#viewport` は user-select: none。編集欄・検索欄・一覧だけ選択できる。
+- 端末側に保存するもの（localStorage）: `wb.views`（表示位置。キーはファイルパスか `untitled:<題名>` ＋ページ）、`wb.settings`（グリッド・ガイド・ミニマップ）、`wb.recent`（最近使ったファイル）。バックアップはデスクトップ版が app_data_dir の `backup.json`、ブラウザ版は IndexedDB。
+- 書き出しで読み込みに失敗する要素があると、html-to-image は Event で失敗する。スケッチ内の img などは中身のない箱に置き換えてあり、失敗したらスケッチを外してもう一度試す。
+
 - Pointer capture のせいで、`dblclick` の `e.target` は viewport になる。要素は `document.elementFromPoint` で引き直す（main.ts の dblclick ハンドラ）。
 - iframe（埋め込み・スケッチ）は DOM の中で動かすと再読み込みされる。render.ts の `placeFrame` / 並べ替えでは、必要なとき以外動かさない。要素の `sig` に `state` を含めないのも同じ理由。
 - 編集操作は `commit(fn)`（履歴を積む → 変更 → 再描画）を通す。ドラッグは、最初に動いたときに一度だけ `pushHistory()` する。
@@ -86,6 +97,8 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
 - ブラウザで: `pnpm vite preview` を立て、Playwright で `?sample&debug` を開く。`__agent.handle('tools/call', {name, arguments}, 'test')` でエージェント API を試せる。
 - 実アプリで: Xvfb の上でデバッグビルドを `<board.json>` を引数にして起動する。`agent.json` のトークンで `/mcp` に POST するか、`whiteboard-player --mcp-stdio` に 1 行 1 メッセージの JSON-RPC を流す。
 - これまでに確かめたこと: 全要素の描画、移動・リサイズ・文字の編集・作成・矢印・Undo、埋め込みでの投票と、埋め込みによるボードの変更、MCP（HTTP と stdio）、ifVersion の衝突、claim の枠、Pages 用の base パス。
+  使いやすさの機能（ズーム・ミニマップ・表示の記憶・ピンチ、回転と回転後のリサイズ、吸着・等間隔、Alt 複製、整列、グループの拡大縮小、接続点・クイック追加、書式コピー、右クリック、消しゴム、レーザー、検索、一覧、PNG/SVG/PDF、ヘルプ、発表、バックアップの復元）。
+- Playwright でドラッグを試すときは、前の操作で表示が動いていないか注意する（クイック追加は新しいブロックへ画面を動かす）。
 
 ## 状態と残り
 

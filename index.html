@@ -12,15 +12,18 @@
     <button data-cmd="save" title="保存 (Ctrl+S)">保存</button>
     <button data-cmd="saveAs" title="名前を付けて保存 (Ctrl+Shift+S)">別名保存</button>
     <button data-cmd="new" title="新規">新規</button>
+    <button id="recent-btn" title="最近使ったファイル">最近 ▾</button>
     <span class="sep"></span>
     <input id="title" spellcheck="false" placeholder="無題のボード" />
     <span id="dirty" title="未保存の変更"></span>
     <span class="grow"></span>
     <button data-cmd="undo" title="元に戻す (Ctrl+Z)">↶</button>
     <button data-cmd="redo" title="やり直す (Ctrl+Shift+Z)">↷</button>
-    <button data-cmd="fit" title="全体表示 (Shift+1)">全体</button>
+    <span class="sep"></span>
+    <button id="export-btn" title="PNG / SVG / PDF に書き出す">書き出し ▾</button>
+    <button id="present-btn" title="セクションごとに発表 (F5)">発表</button>
     <button id="ai-btn"><span id="ai-dot"></span>AI</button>
-    <span id="zoom">100%</span>
+    <button id="help-btn" title="ショートカット一覧 (?)">?</button>
   </header>
   <nav id="tools"></nav>
   <div id="props" hidden></div>
@@ -29,12 +32,44 @@
     <div id="world"></div>
     <div id="overlay"></div>
     <div id="marquee" hidden></div>
+    <canvas id="laser"></canvas>
+    <div id="tip" hidden></div>
+    <div id="hud">
+      <canvas id="minimap" width="200" height="130" title="クリック・ドラッグで移動"></canvas>
+      <div id="zoombar">
+        <button id="zoom-out" title="縮小 (Ctrl+−)">−</button>
+        <button id="zoom-pct" title="倍率・表示の設定">100%</button>
+        <button id="zoom-in" title="拡大 (Ctrl+=)">＋</button>
+        <button id="zoom-map" title="ミニマップ">▣</button>
+      </div>
+    </div>
+    <div id="search" hidden>
+      <input id="search-q" placeholder="ボード内を検索" spellcheck="false" />
+      <span id="search-count"></span>
+      <button id="search-prev" title="前 (Shift+Enter)">↑</button>
+      <button id="search-next" title="次 (Enter)">↓</button>
+      <button id="search-close" title="閉じる (Esc)">×</button>
+    </div>
+    <div id="outline" hidden></div>
+    <div id="presentbar" hidden>
+      <button id="pb-prev" title="前 (←)">◀</button>
+      <span id="pb-count"></span>
+      <button id="pb-next" title="次 (→ / Space)">▶</button>
+      <button id="pb-laser" title="レーザーポインタ (L)">◉ レーザー</button>
+      <button id="pb-exit" title="終了 (Esc)">終了</button>
+    </div>
+    <div id="restore" hidden>
+      <span id="restore-msg"></span>
+      <button id="restore-yes">復元する</button>
+      <button id="restore-no">破棄</button>
+    </div>
     <div id="empty" hidden>
       <p>Claude Whiteboard の書き出しファイル（.json）をここにドロップ、または「開く」</p>
     </div>
   </main>
   <footer id="pages"></footer>
   <div id="toast" hidden></div>
+  <div id="help" hidden></div>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
