@@ -4,6 +4,20 @@ Claude の Whiteboard（claude.ai のアーティファクトの一種）を、�
 同じ仕組み（ドキュメントのストア・claim・context）で、AI エージェントが MCP 経由でボードを操作できる。
 ブラウザ版は GitHub Pages で公開する: https://k-ohki.github.io/Whiteboards/
 
+## アーティファクトとして公開する（最短手順）
+
+claude.ai のアーティファクトにするよう頼まれたら、これだけで済む（設計の説明は下の「アーティファクト版」）。
+
+1. `pnpm artifact` を実行する。ビルドして、公開に使う引数を JSON で標準出力に出す（ビルドのログは標準エラー）。
+   - `publish`: `publish_files` にそのまま渡す `{title, icon, files: [{as, path}]}`
+   - `declare`: `declare_capabilities` に渡す `capabilities`
+2. `list_artifacts` で同じ title のアーティファクトを探す。あれば `get_artifact` で version を取り、その slug・version で `publish_files`（`mode: "replace"`、title と icon は省く）。なければ slug なしで作る。
+3. 新しく作ったとき、または `artifact.config.json` の capabilities を変えたときだけ、`declare_capabilities` を呼ぶ。
+
+- 設定は `artifact.config.json`（題・アイコン・宣言する機能・出力先）。ここを変えれば手順はそのまま。
+- ボードの中身はアーティファクトのデータベースにある。作り直しても消えず、新しいアーティファクトは空のボードで始まる。
+- 特定のアーティファクトの URL や slug はリポジトリに書かない（公開先は使う人ごとに違う）。
+
 ## 守るルール（オーナーの方針）
 
 - 説明は簡潔に、要点を押さえる。
@@ -22,6 +36,7 @@ pnpm app:dev             # Tauri で開発実行
 pnpm app:build           # 配布用ビルド
 PAGES_BASE=/Whiteboards/ pnpm build   # Pages 用（CI が自動で設定）
 pnpm build:artifact      # アーティファクト用 → dist-artifact/（base ./、index.html に #agent-guide を入れる）
+pnpm artifact            # 上のビルド＋公開に使う引数（JSON）を出す
 ```
 
 - URL に `?sample` を付けるとサンプルボードを開く。`?debug` を付けると `window.__S`（アプリの状態）と `window.__agent`（エージェント API）が出る。
@@ -63,6 +78,8 @@ src-tauri/src/
   bridge.rs        `--mcp-stdio` モード: stdio ⇄ HTTP の中継。アプリが起動していなければ起動する
   main.rs          `--mcp-stdio` で分岐
 samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ページ）
+artifact.config.json             アーティファクトとして公開するときの題・アイコン・宣言する機能・出力先
+scripts/artifact.mjs             dist-artifact/ から publish_files / declare_capabilities の引数を作る
 .github/workflows/pages.yml      main への push で Pages にデプロイ
 ```
 
@@ -97,7 +114,7 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
 - 画像: `_blob/local-*`（data URI）は書く前に `assets.upload` し、src を `_blob/<id>` に変える。手元にない `_blob/<id>` は `/_blob/<id>` で読む（`model.ts` の `setBlobServed`）。JSON 書き出しでは `inlineServedAssets` で data URI に戻す。
 - アーティファクトでは confirm / window.open / `<a download>` が使えない。`io.askYesNo` はページ内ダイアログ、`openUrl` は a 要素のクリック、保存は `downloads.save`。
 - AI パネルのチャット: `sample(input, {tools})`。tools は `PAGE_TOOLS`（agent.ts の TOOLS の一部）で、execute は `agent.handle("tools/call", …)`。ラウンド数が少ないので、最後の user ターンに get_context と db_list の結果を入れる。ツール結果は 30KB で切る。
-- 確かめ方: artifact-emulator で `--caps db,user,assets,sample,downloads`。2 つのページを開き、片方から `claude.use('db')` で書くともう片方に出ることを確かめた。公開済み: https://claude.ai/artifact/2dQpjmQy4XK1wN5ESFCVeB
+- 確かめ方: artifact-emulator で `--caps db,user,assets,sample,downloads`。2 つのページを開き、片方から `claude.use('db')` で書くともう片方に出ることを確かめた。
 
 ## 自動レイアウト図
 

@@ -9,7 +9,8 @@
     "tauri": "tauri",
     "app:dev": "tauri dev",
     "app:build": "tauri build",
-    "build:artifact": "tsc --noEmit && vite build --mode artifact"
+    "build:artifact": "tsc --noEmit && vite build --mode artifact",
+    "artifact": "pnpm -s build:artifact 1>&2 && node scripts/artifact.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
