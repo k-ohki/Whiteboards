@@ -114,7 +114,7 @@ scripts/artifact.mjs             dist-artifact/ から publish_files / declare_c
 - 画像: `_blob/local-*`（data URI）は書く前に `assets.upload` し、src を `_blob/<id>` に変える。手元にない `_blob/<id>` は `/_blob/<id>` で読む（`model.ts` の `setBlobServed`）。JSON 書き出しでは `inlineServedAssets` で data URI に戻す。
 - アーティファクトでは confirm / window.open / `<a download>` が使えない。`io.askYesNo` はページ内ダイアログ、`openUrl` は a 要素のクリック、保存は `downloads.save`。
 - AI パネルのチャット: `sample(input, {tools})`。tools は `PAGE_TOOLS`（agent.ts の TOOLS の一部）で、execute は `agent.handle("tools/call", …)`。ラウンド数が少ないので、最後の user ターンに get_context と db_list の結果を入れる。ツール結果は 30KB で切る。
-- 確かめ方: artifact-emulator で `--caps db,user,assets,sample,downloads`。2 つのページを開き、片方から `claude.use('db')` で書くともう片方に出ることを確かめた。公開済み: https://claude.ai/artifact/2dQpjmQy4XK1wN5ESFCVeB
+- 確かめ方: artifact-emulator で `--caps db,user,assets,sample,downloads`。2 つのページを開き、片方から `claude.use('db')` で書くともう片方に出ることを確かめた。
 
 ## 自動レイアウト図
 
