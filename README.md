@@ -143,13 +143,17 @@ claude.ai のアーティファクトとして動かすと、ボードはアー�
 - **画像**：貼り付けた画像はアーティファクトのアセットにアップロードし、`_blob/<id>` で参照します。
 - **権限**：閲覧のみの人には、変更が保存されないことを知らせます。
 
-宣言する機能: `{"db": {}, "user": {}, "assets": {}, "sample": {}, "downloads": true}`
+### 公開のしかた
+
+Claude（Claude Code など、アーティファクトを公開できる環境）に、このリポジトリを開いて「アーティファクトとして公開して」と頼みます。手順は CLAUDE.md の「アーティファクトとして公開する（最短手順）」にあります。
+
+自分で行う場合:
 
 ```sh
-pnpm build:artifact   # dist-artifact/ に出力（相対パス、#agent-guide 入り）
+pnpm artifact   # ビルドして、公開に使う引数（publish_files / declare_capabilities）を JSON で出す
 ```
 
-`dist-artifact/` の全ファイル（`index.html` と `assets/`）をアーティファクトとして公開し、上の機能を宣言します。
+題・アイコン・宣言する機能は `artifact.config.json` で変えられます。
 
 ## ビルド
 

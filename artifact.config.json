@@ -1,0 +1,13 @@
+{
+  "title": "Whiteboard Player",
+  "icon": "whiteboard",
+  "build": "pnpm install --frozen-lockfile && pnpm build:artifact",
+  "outDir": "dist-artifact",
+  "capabilities": {
+    "db": {},
+    "user": {},
+    "assets": {},
+    "sample": {},
+    "downloads": true
+  }
+}
