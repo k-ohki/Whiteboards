@@ -9,6 +9,7 @@ import { exportWorld, ExportFormat } from "./export";
 import { htmlTitle } from "./markdown";
 import * as io from "./io";
 import { Agent, AgentHost } from "./agent";
+import * as DG from "./diagrams";
 import sampleText from "../samples/sample.whiteboard.json?raw";
 
 // ---------------- 状態 ----------------
@@ -74,6 +75,7 @@ const R = new Renderer(
 // ---------------- 描画まわり ----------------
 
 function renderAll() {
+  if (!drag && !editor) DG.relayoutAll(S.board);
   R.playMode = S.play;
   R.render();
   applyView();
@@ -628,6 +630,7 @@ function select(ids: string[], add = false) {
 function movingSet(): Set<string> {
   const ids = new Set<string>();
   for (const id of S.sel) for (const m of groupMates(id)) ids.add(m);
+  for (const id of [...ids]) if (DG.rootIdOf(S.board.els.get(id))) for (const m of DG.subtree(S.board, id)) ids.add(m);
   for (const id of [...ids]) {
     const el = S.board.els.get(id);
     if (el?.type === "container") {
@@ -668,6 +671,8 @@ function insertOrder(el: El) {
 function removeIds(ids: Iterable<string>) {
   const del = new Set(ids);
   for (const id of [...del]) if (S.board.els.get(id)?.locked) del.delete(id);
+  // 図のノードは子孫と枝ごと消す
+  for (const id of [...del]) for (const m of DG.subtree(S.board, id)) del.add(m);
   // 付いている矢印・ステッカーも消す
   for (const e of S.board.els.values()) {
     if (e.type === "arrow" && (del.has(e.from) || del.has(e.to))) del.add(e.id);
@@ -708,6 +713,7 @@ function pasteEls(els: El[], offset = 24) {
       }
     }
     if (n.type === "sticker" && typeof n.on === "string") n.on = map.get(n.on) ?? n.on;
+    if (n.dg && typeof n.dg === "object") for (const k of ["d", "p", "c"]) if (typeof n.dg[k] === "string") n.dg[k] = map.get(n.dg[k]) ?? n.dg[k];
     if (n.groups) n.groups = n.groups.map((g) => groupMap.get(g) ?? (groupMap.set(g, newGroupId()), groupMap.get(g)!));
     return n;
   });
@@ -824,7 +830,7 @@ function applyEmbedEdits(_from: string, edits: any[]): boolean {
 let editor: HTMLTextAreaElement | null = null;
 let editorCommit: ((v: string) => void) | null = null;
 
-function showEditor(rect: Box, value: string, opts: { fontSize: number; align?: string; multiline?: boolean; placeholder?: string }, onCommit: (v: string) => void) {
+function showEditor(rect: Box, value: string, opts: { fontSize: number; align?: string; multiline?: boolean; placeholder?: string; onKey?: (e: KeyboardEvent) => boolean }, onCommit: (v: string) => void) {
   hideEditor(true);
   const ta = document.createElement("textarea");
   ta.className = "inline-editor";
@@ -849,6 +855,7 @@ function showEditor(rect: Box, value: string, opts: { fontSize: number; align?: 
   ta.addEventListener("input", grow);
   ta.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (opts.onKey?.(e)) return;
     // Ctrl+B / Ctrl+I: 選択範囲を太字・斜体の記法で囲む
     if ((e.ctrlKey || e.metaKey) && (e.code === "KeyB" || e.code === "KeyI")) {
       e.preventDefault();
@@ -901,8 +908,19 @@ function editElement(id: string, at?: { clientX: number; clientY: number; target
   };
   switch (el.type) {
     case "shape":
-    case "note":
-      return showEditor(box, el.text ?? "", { fontSize: textSize(el.size, 15), align: el.textAlign ?? (el.type === "shape" ? "center" : "left"), multiline: true }, (v) => done("text", v));
+    case "note": {
+      // 図のノード: Enter で兄弟、Tab で子を足して続けて書く（Shift+Enter で改行）
+      const onKey = DG.rootIdOf(el)
+        ? (e: KeyboardEvent) => {
+            if (e.isComposing || (e.key !== "Tab" && (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey))) return false;
+            e.preventDefault();
+            hideEditor(true);
+            diagramAdd(id, e.key === "Tab" ? "child" : "sibling");
+            return true;
+          }
+        : undefined;
+      return showEditor(box, el.text ?? "", { fontSize: textSize(el.size, 15), align: el.textAlign ?? (el.type === "shape" ? "center" : "left"), multiline: true, onKey }, (v) => done("text", v));
+    }
     case "text":
       return showEditor({ ...box, w: Math.max(box.w, 120) }, el.text ?? "", { fontSize: textSize(el.size, 16), align: el.textAlign, multiline: true, placeholder: el.placeholder }, (v) => {
         if (!v.trim() && !el.placeholder) commit(() => removeIds([id]));
@@ -1230,6 +1248,7 @@ viewport.addEventListener("pointermove", (e) => {
           if (typeof o.y === "number") el.y = o.y + dy;
         }
       }
+      diagramDragHint(drag);
       markDirty();
       R.render();
       drawOverlay();
@@ -1414,6 +1433,7 @@ function endPointer(e: PointerEvent) {
     }
     case "move":
       if (d.dup) toast("複製しました");
+      else diagramDrop(d);
       renderAll();
       break;
     default:
@@ -1761,6 +1781,19 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "?") return toggleHelp(true);
   if (k === "]") return cmdOrder(true);
   if (k === "[") return cmdOrder(false);
+  if (S.sel.size === 1 && DG.rootIdOf(S.board.els.get([...S.sel][0]))) {
+    const id = [...S.sel][0];
+    if (e.key === "Tab") { e.preventDefault(); return diagramAdd(id, "child"); }
+    if (k === "enter" && !e.shiftKey) { e.preventDefault(); return diagramAdd(id, "sibling"); }
+    if (e.key === "F2" || (k === "enter" && e.shiftKey)) { e.preventDefault(); return editElement(id); }
+    if (e.altKey && (k === "arrowup" || k === "arrowdown")) {
+      e.preventDefault();
+      const dir = k === "arrowup" ? -1 : 1;
+      pushHistory();
+      if (DG.reorder(S.board, id, dir)) { markDirty(); renderAll(); } else S.undo.pop();
+      return;
+    }
+  }
   if (k === "enter" && S.sel.size === 1) { e.preventDefault(); return editElement([...S.sel][0]); }
   const arrows: Record<string, Pt> = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] };
   if (arrows[k] && S.sel.size) {
@@ -1832,6 +1865,9 @@ document.addEventListener("paste", async (e) => {
       }
     } catch {}
     e.preventDefault();
+    // 図のノードを選んでいるときは、行ごとに子として足す（字下げで階層）
+    const sel1 = S.sel.size === 1 ? [...S.sel][0] : null;
+    if (sel1 && DG.rootIdOf(S.board.els.get(sel1)) && diagramAddOutline(sel1, text)) return;
     const [x, y] = centerWorld();
     const [id] = nextId(S.board);
     commit(() => {
@@ -1917,6 +1953,12 @@ function drawTools() {
     };
     nav.appendChild(b);
   }
+  const mm = document.createElement("button");
+  mm.textContent = "✳";
+  mm.title = "マインドマップ（自動レイアウト）";
+  mm.disabled = S.play;
+  mm.onclick = () => diagramMenu(mm);
+  nav.appendChild(mm);
   nav.appendChild(document.createElement("hr"));
   for (const [icon, label, on, fn] of [
     ["⌕", "検索 (Ctrl+F)", !$("#search").hidden, () => openSearch()],
@@ -2103,6 +2145,7 @@ function drawProps() {
     btn("↻", "まとめて 90° 回転", () => rotateSelBy(90));
     sep();
   }
+  if (els.length === 1 && DG.rootIdOf(els[0])) diagramProps(els[0], btn, addLabel, sep);
   btn("⧉", "複製 (Ctrl+D)", () => cmdDuplicate());
   btn("前面", "最前面へ (])", () => cmdOrder(true));
   btn("背面", "最背面へ ([)", () => cmdOrder(false));
@@ -2276,6 +2319,7 @@ function duplicateIds(ids: string[], offset = 0): Map<string, string> {
       else if (Array.isArray(n[k])) n[k] = [n[k][0] + offset, n[k][1] + offset];
     }
     if (n.type === "sticker" && typeof n.on === "string") n.on = map.get(n.on) ?? n.on;
+    if (n.dg && typeof n.dg === "object") for (const k of ["d", "p", "c"]) if (typeof n.dg[k] === "string") n.dg[k] = map.get(n.dg[k]) ?? n.dg[k];
     if (n.groups) n.groups = n.groups.map((g) => gmap.get(g) ?? (gmap.set(g, newGroupId()), gmap.get(g)!));
     return n;
   });
@@ -2324,6 +2368,176 @@ function quickAdd(id: string, side: Side) {
     if (s.x < 0 || s.y < 0 || s.x + s.w > vr.width || s.y + s.h > vr.height) centerOn(nb);
   }
   editElement(n.id);
+}
+
+// ---------------- 自動レイアウト図（マインドマップ） ----------------
+
+function revealBox(id: string) {
+  const nb = R.boxOf(id);
+  if (!nb) return;
+  const vr = viewport.getBoundingClientRect();
+  const s = toScreen(nb);
+  if (s.x < 0 || s.y < 0 || s.x + s.w > vr.width || s.y + s.h > vr.height) centerOn(nb);
+}
+
+/** 子・兄弟を足して、そのまま文字を書けるようにする */
+function diagramAdd(id: string, how: "child" | "sibling") {
+  const n = how === "child" ? DG.makeChild(S.board, id) : DG.makeSibling(S.board, id);
+  if (!n) return;
+  commit(() => {
+    S.board.els.set(n.id, n);
+    insertOrder(n);
+    DG.settle(S.board, n);
+    select([n.id]);
+  });
+  revealBox(n.id);
+  editElement(n.id);
+}
+
+/** アウトラインの各項目を、id のノードの子孫として足す */
+function diagramAddOutline(id: string, text: string): boolean {
+  const SYN = "\u0000";
+  const tree = DG.parseOutline(text, SYN);
+  if (!tree) return false;
+  const tops = tree.text === SYN ? tree.children : [tree];
+  commit(() => {
+    const add = (parentId: string, t: { text: string; children: any[] }) => {
+      const n = DG.makeChild(S.board, parentId, t.text);
+      if (!n) return;
+      S.board.els.set(n.id, n);
+      insertOrder(n);
+      for (const c of t.children) add(n.id, c);
+    };
+    for (const t of tops) add(id, t);
+  });
+  return true;
+}
+
+function diagramCreate(outline: string) {
+  const tree = DG.parseOutline(outline);
+  if (!tree) return;
+  const els = DG.createFromOutline(S.board, "mindmap", tree, centerWorld());
+  commit(() => {
+    addElements(els);
+    select([els[0].id]);
+  });
+  const ids = els.map((e) => e.id);
+  const u = boxUnion(ids.map((id) => R.boxOf(id)).filter((b): b is Box => !!b));
+  if (u) {
+    const vr = viewport.getBoundingClientRect();
+    const s = toScreen(u);
+    if (s.x < 0 || s.y < 0 || s.x + s.w > vr.width || s.y + s.h > vr.height) animateView(viewFor(u));
+  }
+}
+
+const DG_SAMPLE = "中心テーマ\n- アイデア\n  - 詳しく\n- 課題\n- 次にやること";
+
+function diagramMenu(anchor: HTMLElement) {
+  openMenu(anchor, [
+    { label: "新しいマインドマップ", run: () => diagramCreate(DG_SAMPLE) },
+    { label: "アウトラインから作成…", run: () => outlineDialog() },
+  ]);
+}
+
+function outlineDialog() {
+  const wrap = document.createElement("div");
+  wrap.className = "dg-dialog";
+  wrap.innerHTML =
+    `<div class="dg-box" role="dialog" aria-label="アウトラインから作成"><h3>アウトラインから作成</h3>` +
+    `<p>字下げした箇条書き（Markdown）を貼り付けてください。1 行目が中心になります。</p>` +
+    `<textarea rows="12" spellcheck="false"></textarea>` +
+    `<div class="dg-actions"><button type="button" data-a="cancel">キャンセル</button><button type="button" data-a="ok" class="primary">作成</button></div></div>`;
+  document.body.appendChild(wrap);
+  const ta = wrap.querySelector("textarea")!;
+  ta.value = DG_SAMPLE;
+  const close = () => { wrap.remove(); viewport.focus(); };
+  const ok = () => { const v = ta.value; close(); diagramCreate(v); };
+  wrap.addEventListener("click", (e) => {
+    const a = (e.target as HTMLElement).dataset.a;
+    if (a === "ok") ok();
+    else if (a === "cancel" || e.target === wrap) close();
+  });
+  ta.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Escape") close();
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ok(); }
+    if (e.key === "Tab") {
+      // Tab / Shift+Tab で行の字下げ
+      e.preventDefault();
+      const a = ta.selectionStart, v = ta.value;
+      const ls = v.lastIndexOf("\n", a - 1) + 1;
+      if (e.shiftKey) {
+        if (v.startsWith("  ", ls)) { ta.setRangeText("", ls, ls + 2, "end"); ta.setSelectionRange(Math.max(ls, a - 2), Math.max(ls, a - 2)); }
+      } else { ta.setRangeText("  ", ls, ls, "end"); ta.setSelectionRange(a + 2, a + 2); }
+    }
+  });
+  ta.focus();
+  ta.select();
+}
+
+let dropHint: string | null = null;
+
+function clearDropHint() {
+  if (dropHint) R.nodes.get(dropHint)?.dom?.classList.remove("dg-drop");
+  dropHint = null;
+}
+
+/** 図のノードをドラッグ中: オーガニックなら周りを物理でよけさせ、付け替え先を光らせる */
+function diagramDragHint(d: Extract<Drag, { kind: "move" }>) {
+  clearDropHint();
+  if (d.dup || S.sel.size !== 1) return;
+  const id = [...S.sel][0];
+  const el = S.board.els.get(id);
+  const rid = DG.rootIdOf(el);
+  if (!el || !rid || rid === id) return;
+  DG.liveRelax(S.board, rid, new Set(d.orig.keys()));
+  const c: Pt = [(el.x ?? 0) + (el.w ?? 0) / 2, (el.y ?? 0) + (el.h ?? 0) / 2];
+  const t = DG.dropTarget(S.board, id, c, (x) => R.boxOf(x));
+  if (!t) return;
+  dropHint = t;
+  requestAnimationFrame(() => { if (dropHint === t) R.nodes.get(t)?.dom?.classList.add("dg-drop"); });
+}
+
+/** ドラッグを終えたとき: 付け替え・並べ替え・固定。最後の renderAll で配置し直す */
+function diagramDrop(d: Extract<Drag, { kind: "move" }>) {
+  clearDropHint();
+  if (!d.pushed || S.sel.size !== 1) return;
+  const id = [...S.sel][0];
+  const el = S.board.els.get(id);
+  const rid = DG.rootIdOf(el);
+  if (!el || !rid || rid === id) return;
+  const c: Pt = [(el.x ?? 0) + (el.w ?? 0) / 2, (el.y ?? 0) + (el.h ?? 0) / 2];
+  DG.dropNode(S.board, id, c, (x) => R.boxOf(x));
+}
+
+function diagramProps(el: El, btn: (label: string, title: string, fn: () => void, on?: boolean) => HTMLButtonElement, addLabel: (t: string) => void, sep: () => void) {
+  const rid = DG.rootIdOf(el)!;
+  const root = S.board.els.get(rid);
+  if (!root) return;
+  const o = DG.optsOf(root);
+  const setOpt = (k: string, v: unknown) => commit(() => { root.diagram = { ...root.diagram, [k]: v }; });
+  addLabel("マインドマップ");
+  btn("＋子", "子を追加 (Tab)", () => diagramAdd(el.id, "child"));
+  if (el.id !== rid) btn("＋兄弟", "兄弟を追加 (Enter)", () => diagramAdd(el.id, "sibling"));
+  sep();
+  addLabel("配置");
+  btn("ツリー", "ツリー配置（毎回同じ形）", () => setOpt("mode", "tree"), o.mode !== "organic");
+  btn("放射", "放射状（物理で配置。ドラッグした位置で固定）", () => setOpt("mode", "organic"), o.mode === "organic");
+  if (o.mode === "organic") {
+    btn("固定を外す", "ドラッグで固定した位置を戻す", () => commit(() => DG.unpinAll(S.board, rid)));
+  } else {
+    btn("→", "右へ広げる", () => setOpt("dir", "right"), o.dir === "right");
+    btn("↔", "両側へ広げる", () => setOpt("dir", "both"), (o.dir ?? "both") === "both");
+    btn("←", "左へ広げる", () => setOpt("dir", "left"), o.dir === "left");
+    btn("曲線", "枝を曲線（ペン線）で描く", () => setOpt("edge", "curve"), o.edge !== "elbow");
+    btn("直角", "枝を直角の線（矢じりなし）で描く", () => setOpt("edge", "elbow"), o.edge === "elbow");
+  }
+  btn(o.auto === false ? "自動 OFF" : "自動", "自動レイアウトのオン・オフ", () => setOpt("auto", o.auto === false), o.auto !== false);
+  btn("MD", "アウトライン（Markdown）をコピー", () => {
+    void navigator.clipboard?.writeText(DG.outlineOf(S.board, rid)).then(() => toast("アウトラインをコピーしました"), () => toast("コピーできませんでした"));
+  });
+  btn("解除", "普通の図形に戻す（自動レイアウトをやめる）", () => commit(() => DG.unwrap(S.board, rid)));
+  sep();
 }
 
 // ---------------- 消しゴム ----------------
@@ -2894,6 +3108,7 @@ const HELP: [string, [string, string][]][] = [
   ["表示", [["Ctrl + ホイール / ピンチ", "拡大・縮小"], ["ホイール / Space+ドラッグ / H", "移動"], ["Ctrl + = / Ctrl + −", "拡大 / 縮小（段階）"], ["Shift + 1", "全体を表示"], ["Shift + 2", "選択範囲に合わせる"], ["Shift + 0", "100%"], ["Ctrl + F", "検索"], ["Ctrl + Shift + O", "要素一覧"]]],
   ["ツール", [["V / H", "選択 / 手のひら"], ["N / R / O / D", "付箋 / ブロック / 楕円 / ひし形"], ["T / F / A", "テキスト / セクション / 矢印"], ["P / E / L", "ペン / 消しゴム / レーザー"]]],
   ["編集", [["ダブルクリック / Enter", "文字を編集"], ["Ctrl + B / Ctrl + I", "太字 / 斜体（編集中）"], ["Ctrl + C / X / V / D", "コピー / 切り取り / 貼り付け / 複製"], ["Alt + ドラッグ", "複製しながら移動"], ["Ctrl を押しながらドラッグ", "吸着しない"], ["Shift + 回転", "15° ずつ"], ["Ctrl + 矢印キー", "隣にブロックを追加"], ["Ctrl + Alt + C / V", "書式のコピー / 貼り付け"], ["Ctrl + G / Ctrl + Shift + G", "グループ化 / 解除"], ["] / [", "最前面 / 最背面"], ["Alt + A / H / D", "左 / 中央 / 右揃え"], ["Alt + W / V / S", "上 / 中央 / 下揃え"], ["Alt + Shift + H / V", "横 / 縦に等間隔"], ["Ctrl + Z / Ctrl + Shift + Z", "元に戻す / やり直す"]]],
+  ["マインドマップ", [["Tab", "子を追加"], ["Enter", "兄弟を追加（ルートなら子）"], ["F2 / Shift + Enter", "文字を編集"], ["Alt + ↑ / ↓", "兄弟の中で並べ替え"], ["ノードを別のノードへドラッグ", "付け替え"], ["Delete", "子孫ごと削除"]]],
   ["ファイル・発表", [["Ctrl + S / Ctrl + Shift + S", "保存 / 別名で保存"], ["Ctrl + O", "開く"], ["F5", "発表（セクションごと）"], ["← / → / Space", "前 / 次のスライド"], ["?", "この一覧"]]],
 ];
 
@@ -3071,6 +3286,14 @@ const host: AgentHost = {
     loadBoard(b, null);
   },
   insertOrder: (el) => insertOrder(el),
+  relayout: () => void DG.relayoutAll(S.board),
+  diagramFromOutline(kind, outline, at) {
+    const tree = DG.parseOutline(outline);
+    if (!tree) throw new Error("outline が空です");
+    const els = DG.createFromOutline(S.board, kind, tree, at ?? centerWorld());
+    if (!els.length) throw new Error(`kind "${kind}" はありません（使えるもの: ${Object.keys(DG.KINDS).join(", ")}）`);
+    return els;
+  },
 };
 
 agent = new Agent(host);

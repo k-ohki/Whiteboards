@@ -45,6 +45,14 @@ src/
   agent.ts         エージェント API（ドキュメントのストア、version、claim、context、MCP ツールの定義と処理）
   agent-guide.ts   guide ツールが返すエージェント向けガイド
   io.ts            Tauri とブラウザの入出力の切り替え
+  diagrams/        自動レイアウト図（今はマインドマップ）
+    index.ts       登録（KINDS）、ボードから木を組む、署名を比べて変わった図だけ配置し直す（relayoutAll）、
+                   ノードの追加・並べ替え・付け替え（dropNode）、取り込み（normalize）、Markdown 化
+    types.ts       DiagramKind（size / layout / nodeStyle）と、データの持ち方の説明
+    mindmap.ts     ツリー配置（右・左・両側、曲線 / 直角の枝）と放射配置（物理）
+    force.ts       d3-force の設定（乱数の種固定・回数固定）と、矩形どうしの衝突の力
+    measure.ts     canvas で文字を測り、ノードの大きさを決める（DOM の描画を待たない）
+    outline.ts     字下げした箇条書き ⇔ 木
 src-tauri/src/
   lib.rs           コマンド（initial_file / read_text / write_text）と setup
   agent.rs         MCP サーバ（axum、127.0.0.1:47821〜47830 の /mcp、Bearer トークン、JSON 応答のみ）。tools/* は webview に中継する
@@ -75,6 +83,19 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
 - claim: `board/claim-<id>` は Board に入れず、`Agent.claims` に置く（ファイルに保存しない）。`{}` で終わり、3 分動きがなければ消える。
 - 安全: 127.0.0.1 だけで受け、Host / Origin を確認し、Bearer トークンを必須にする。AI パネルで接続のオン・オフと読み取り専用を切り替えられる（localStorage の `wb.agent.enabled` と `wb.agent.readonly`）。
 - ツールを足すときは `TOOLS`（スキーマ）、`Agent.call` の switch、`agent-guide.ts`、README のツール表を揃えて更新する。
+
+## 自動レイアウト図
+
+- データ: ルートに `diagram: {kind, v, dir, edge, mode, auto}`、ノードに `dg: {d: ルート, p: 親, o: 順, side?, pin?}`、枝（生成要素）に `dg: {d, gen: "edge", c: 子}`。
+  どれも普通の要素で、Claude の Whiteboard では無視される拡張項目（rotation と同じ扱い）。
+- `renderAll()` の先頭で `DG.relayoutAll()` を呼ぶ（ドラッグ中・文字の編集中は呼ばない）。図ごとの署名（要素の JSON）が前回と同じなら何もしない。
+  `commit` の中の変更は、続く renderAll で配置され、同じ Undo 1 回分になる。エージェントの db_write は、version を確定する前に `host.relayout()` を呼ぶ（配置の変更を人の edits に数えないため）。
+- 配置は決定的にする（同じ入力 → 同じ出力）。Undo で戻した状態を配置し直しても変化しない。物理（放射）も、ツリー配置を初期位置にし、乱数の種と回数を固定している。
+  ドラッグ中のプレビュー（`liveRelax`）だけは今の位置から緩めるので、離したときに少し動く。
+- 枝は子ごとに 1 つ。同じ子・同じ type の枝は id を使い回す。消した直後に同じ id で別の type を作ることがあるので、render.ts は種類が変わった id の DOM を作り直す。
+- 直角の枝は `bends: ["h", n]` で、親子の高さが近くても直角に折る（bends なしで向かい合う 2 辺が 44px 未満だと斜めの直線になるため）。
+- 図の種類を足すときは: `DiagramKind` を実装して `KINDS` に登録、agent.ts の `diagram_create` の enum、agent-guide.ts、README を揃える。
+  フロー図・電気図面のようなグラフは ELK（elkjs、動的 import）を使う予定。
 
 ## 実装上の注意
 

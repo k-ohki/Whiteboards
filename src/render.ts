@@ -64,9 +64,10 @@ export class Renderer {
   render() {
     const b = this.getBoard();
     const list = this.visible();
-    const want = new Set(list.map((e) => e.id));
+    const want = new Map(list.map((e) => [e.id, e.type]));
     for (const [id, n] of this.nodes) {
-      if (!want.has(id)) {
+      // 消えた要素と、同じ id で種類が変わった要素（消してすぐ同じ id で作った場合）は作り直す
+      if (!want.has(id) || !n.dom.classList.contains(`el-${want.get(id)}`)) {
         n.dom.remove();
         this.nodes.delete(id);
       }
