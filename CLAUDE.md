@@ -102,7 +102,7 @@ samples/sample.whiteboard.json   全要素を含むテスト用ボード（2 ペ
 
 ## 状態と残り
 
-- GitHub Pages: ワークフローは用意済み。リポジトリの Settings → Pages で Source を **GitHub Actions** にする必要がある（このセッションからは変更できなかった）。初回のデプロイは build は成功し、deploy で失敗したので、有効にしてから再実行する。
+- GitHub Pages: 有効（Source は GitHub Actions）。main に push すると自動でデプロイされる。公開先は https://k-ohki.github.io/Whiteboards/
 - macOS / Windows でのビルドは未確認（確認したのは Linux だけ）。stdio ブリッジは、Windows の GUI サブシステムでもパイプが使える前提。
 - 再現していないもの: スケッチ内の部品への矢印（スケッチの枠につながる）、描画の上に人が描き足した部分（paint）、ライブカーソル、コメント、タイマー。
 - 案: Tauri のビルド・リリース用ワークフロー、エージェント向けのスクリーンショットツール、ファイルの関連付け（macOS は `RunEvent::Opened` の対応が要る）。
